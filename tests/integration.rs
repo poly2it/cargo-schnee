@@ -2018,3 +2018,85 @@ fn fixture_runtime_reference_violation_names_the_file() {
         "the failure does not name the file:\n{stderr}"
     );
 }
+
+/// Run `program` with `args` in `dir` and assert that it succeeds.
+fn run_in(dir: &Path, program: &str, args: &[&str], env: &[(&str, &Path)]) -> String {
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap_or_else(|e| panic!("Failed to run {program}: {e}"));
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "{program} {args:?} failed in {}:\n{stdout}\n{}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stdout
+}
+
+/// `lib.buildPackage` builds a git dependency whose build script reads a file
+/// elsewhere in its repository, as Cargo does from its own git checkout.
+#[test]
+#[ignore]
+fn build_package_git_dependency_reads_its_repository() {
+    let fixture = fresh_fixture_copy("git-dep-repository");
+    let repo = fixture.join("repo");
+    let consumer = fixture.join("consumer");
+    let _ = std::fs::remove_dir_all(fixture.join(".git"));
+
+    run_in(&repo, "git", &["init", "--quiet"], &[]);
+    run_in(&repo, "git", &["add", "."], &[]);
+    run_in(
+        &repo,
+        "git",
+        &["-c", "user.name=test", "-c", "user.email=test@example.com"]
+            .into_iter()
+            .chain(["commit", "--quiet", "-m", "greeting"])
+            .collect::<Vec<_>>(),
+        &[],
+    );
+
+    let manifest = consumer.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let url = format!("file://{}", repo.display());
+    std::fs::write(&manifest, text.replace("GREETING_REPO_URL", &url)).unwrap();
+    let cargo_home = fixture.join("cargo-home");
+    run_in(
+        &consumer,
+        "cargo",
+        &["generate-lockfile"],
+        &[("CARGO_HOME", &cargo_home)],
+    );
+
+    let expr = format!(
+        r#"let
+          schnee = builtins.getFlake "git+file://{root}";
+          pkgs = import schnee.inputs.nixpkgs {{ system = builtins.currentSystem; }};
+        in schnee.lib.buildPackage {{
+          inherit pkgs;
+          src = {consumer};
+          cargoLock = {consumer}/Cargo.lock;
+        }}"#,
+        root = env!("CARGO_MANIFEST_DIR"),
+        consumer = consumer.display(),
+    );
+    let out = run_in(
+        &fixture,
+        "nix",
+        &[
+            "build",
+            "--impure",
+            "--no-link",
+            "--print-out-paths",
+            "--expr",
+            &expr,
+        ],
+        &[],
+    );
+    let binary = Path::new(out.trim()).join("bin/consumer");
+    let greeting = run_in(&fixture, &binary.to_string_lossy(), &[], &[]);
+    assert_eq!(greeting.trim(), "hello from the repository root");
+}

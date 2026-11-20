@@ -1,0 +1,9 @@
+[package]
+name = "consumer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+greeting = { git = "GREETING_REPO_URL" }
+
+[workspace]

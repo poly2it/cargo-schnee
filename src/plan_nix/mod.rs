@@ -1281,6 +1281,10 @@ fn assign_per_crate_src_stores(
         .into_iter()
         .filter(|f| !other_packages.iter().any(|d| f.starts_with(d)))
         .collect();
+    let store_dir = store_paths::store_dir();
+    let vendor_store = std::fs::canonicalize(vendor_str).ok().and_then(|p| {
+        store_paths::store_path_of(&p.to_string_lossy(), &store_dir).map(String::from)
+    });
     for i in 0..units.len() {
         let (is_local, is_bsr) = (
             units[i].is_local,
@@ -1305,10 +1309,15 @@ fn assign_per_crate_src_stores(
             // A vendored crate is already a content-addressed store path
             // behind the vendor symlink farm, so the slice is the symlink's
             // target. Re-adding would capture the symlink itself, whose
-            // target is not mounted in the compile sandbox.
+            // target is not mounted in the compile sandbox. A git crate's
+            // target is its directory inside a checkout of its repository,
+            // and the unit's source is the whole checkout, so a build script
+            // still reaches files elsewhere in the repository. `cargo vendor`
+            // output holds every crate in the vendor directory's own store
+            // path, which is no checkout and stays sliced to the crate.
             let full = format!("{root}/{crate_rel}");
             let key = format!("{root}\u{0}{crate_rel}");
-            let store = match per_crate.get(&key) {
+            let target = match per_crate.get(&key) {
                 Some(p) => p.clone(),
                 None => {
                     let p = std::fs::canonicalize(&full)
@@ -1319,7 +1328,11 @@ fn assign_per_crate_src_stores(
                     p
                 }
             };
-            rebase_unit(&mut units[i], &full, &store);
+            let store = match store_paths::store_path_of(&target, &store_dir) {
+                Some(checkout) if Some(checkout) != vendor_store.as_deref() => checkout.to_string(),
+                _ => target.clone(),
+            };
+            rebase_unit(&mut units[i], &full, &target);
             unit_src_store[i] = store;
             continue;
         }
