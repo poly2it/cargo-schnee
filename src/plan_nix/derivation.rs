@@ -6,7 +6,7 @@ use crate::nix_encoding::{extract_hash_part, nix_base32_encode};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tracing::debug;
 
@@ -15,16 +15,18 @@ use tracing::debug;
 const JSON_FLAGS: &str = "--json=diagnostic-rendered-ansi,artifacts";
 
 /// Built-in lookup table mapping `links` values to env vars that tell -sys crates
-/// to use pkg-config instead of building bundled C code.
-const SYS_PKG_CONFIG_ENVS: &[(&str, &str)] = &[
-    ("cubeb", "LIBCUBEB_SYS_USE_PKG_CONFIG"),
-    ("git2", "LIBGIT2_NO_VENDOR"),
-    ("openssl", "OPENSSL_NO_VENDOR"),
-    ("sqlite3", "LIBSQLITE3_SYS_USE_PKG_CONFIG"),
-    ("ssh2", "LIBSSH2_SYS_USE_PKG_CONFIG"),
-    ("z", "LIBZ_SYS_USE_PKG_CONFIG"),
-    ("zip", "LIBZIP_SYS_USE_PKG_CONFIG"),
-    ("zstd", "ZSTD_SYS_USE_PKG_CONFIG"),
+/// to use pkg-config instead of building bundled C code, and to the pkg-config
+/// module that has to be on `PKG_CONFIG_PATH` for that to work. Without the
+/// module the crate builds its bundled sources, as it chose to.
+const SYS_PKG_CONFIG_ENVS: &[(&str, &str, &str)] = &[
+    ("cubeb", "LIBCUBEB_SYS_USE_PKG_CONFIG", "libcubeb"),
+    ("git2", "LIBGIT2_NO_VENDOR", "libgit2"),
+    ("openssl", "OPENSSL_NO_VENDOR", "openssl"),
+    ("sqlite3", "LIBSQLITE3_SYS_USE_PKG_CONFIG", "sqlite3"),
+    ("ssh2", "LIBSSH2_SYS_USE_PKG_CONFIG", "libssh2"),
+    ("z", "LIBZ_SYS_USE_PKG_CONFIG", "zlib"),
+    ("zip", "LIBZIP_SYS_USE_PKG_CONFIG", "libzip"),
+    ("zstd", "ZSTD_SYS_USE_PKG_CONFIG", "libzstd"),
 ];
 
 /// Keys of the build-script-run units whose `cargo:rustc-link-lib` and
@@ -1256,8 +1258,13 @@ fn build_run_script(
             .or_else(|| {
                 SYS_PKG_CONFIG_ENVS
                     .iter()
-                    .find(|(k, _)| *k == links)
-                    .map(|(_, v)| *v)
+                    .find(|(k, _, module)| {
+                        *k == links
+                            && pkg_config_path
+                                .split(':')
+                                .any(|dir| Path::new(dir).join(format!("{module}.pc")).exists())
+                    })
+                    .map(|(_, v, _)| *v)
             });
         if let Some(var) = env_var {
             script.push_str(&format!("export {}=1 && ", var));
@@ -2834,6 +2841,21 @@ mod tests {
     /// The derivation of `units[idx]` in a shell whose `PKG_CONFIG_PATH`
     /// names `PKG_CONFIG_DIR`, with the workspace opting `opted_in` in.
     fn with_pkg_config(units: &[NixUnit], idx: usize, opted_in: &[String]) -> serde_json::Value {
+        with_pkg_config_path(
+            units,
+            idx,
+            opted_in,
+            &format!("{PKG_CONFIG_DIR}/lib/pkgconfig"),
+        )
+    }
+
+    /// [`with_pkg_config`] with `PKG_CONFIG_PATH` set to `pkg_config_path`.
+    fn with_pkg_config_path(
+        units: &[NixUnit],
+        idx: usize,
+        opted_in: &[String],
+        pkg_config_path: &str,
+    ) -> serde_json::Value {
         let key_to_idx: HashMap<String, usize> = units
             .iter()
             .enumerate()
@@ -2864,7 +2886,7 @@ mod tests {
             "x86_64-linux",
             &[],
             &Some("/nix/store/pkg-config/bin/pkg-config".into()),
-            &format!("{PKG_CONFIG_DIR}/lib/pkgconfig"),
+            pkg_config_path,
             &[PKG_CONFIG_DIR.to_string()],
             &TargetConfig::native(),
             &[],
@@ -2885,6 +2907,28 @@ mod tests {
             &test_policy(),
         )
         .unwrap()
+    }
+
+    /// A `-sys` crate that can build its library from bundled sources is
+    /// told to use pkg-config only when pkg-config can find the library.
+    /// `libsqlite3-sys` with `bundled` otherwise asks the linker for a
+    /// system `-lsqlite3` that no input provides.
+    #[test]
+    fn sys_crate_uses_pkg_config_only_when_its_library_is_on_the_path() {
+        let mut units = build_script_units(&[]);
+        units[1].links = Some("sqlite3".into());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let script = |units: &[NixUnit]| {
+            with_pkg_config_path(units, 1, &[], &path)["args"][1]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(!script(&units).contains("LIBSQLITE3_SYS_USE_PKG_CONFIG"));
+
+        std::fs::write(dir.path().join("sqlite3.pc"), "").unwrap();
+        assert!(script(&units).contains("export LIBSQLITE3_SYS_USE_PKG_CONFIG=1 && "));
     }
 
     fn reads_pkg_config_inputs(drv: &serde_json::Value) -> bool {
