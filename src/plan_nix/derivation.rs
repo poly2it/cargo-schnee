@@ -498,7 +498,7 @@ pub(super) fn construct_derivation(
     let mut input_srcs_vec: Vec<String> = input_srcs.into_iter().collect();
     input_srcs_vec.sort();
 
-    let args = super::execve::bash_args(script, Vec::new(), &input_drvs, &mut env)?;
+    let args = super::execve::bash_args(script, &input_drvs, &mut env)?;
 
     Ok(serde_json::json!({
         "name": unit.drv_name,
@@ -1527,6 +1527,29 @@ pub(super) fn downstream_placeholder(drv_store_path: &str, output_name: &str) ->
     let input = format!("nix-upstream-output:{}:{}", hash_part, output_path_name);
     let digest = Sha256::digest(input.as_bytes());
     Ok(format!("/{}", nix_base32_encode(&digest)))
+}
+
+/// The `env` of a derivation that hands `attrs` to its builder as
+/// structured attributes. Nix then sets no attribute as an environment
+/// variable, so no attribute is subject to the `execve` size limit, and
+/// writes them to `.attrs.json` and to `.attrs.sh`, which a Bash builder
+/// sources. `__json` is compact with sorted keys, the form Nix writes it in,
+/// so a derivation Nix reads and writes again keeps its bytes.
+pub(super) fn structured_env(
+    attrs: serde_json::Value,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut env = serde_json::Map::new();
+    env.insert("__json".into(), attrs.to_string().into());
+    env.insert("out".into(), self_placeholder("out").into());
+    env
+}
+
+/// `srcs` in the order Nix writes `inputSrcs` in, so that a derivation
+/// `nix derivation add` registers lands at the path computed here.
+pub(super) fn sorted_srcs<const N: usize>(srcs: [&str; N]) -> Vec<&str> {
+    let mut srcs = srcs.to_vec();
+    srcs.sort_unstable();
+    srcs
 }
 
 pub(super) fn self_placeholder(output_name: &str) -> String {

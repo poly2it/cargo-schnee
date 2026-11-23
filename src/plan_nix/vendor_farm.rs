@@ -10,7 +10,7 @@
 
 use super::aterm::{collect_drv_refs, compute_drv_store_path, serialize_derivation_aterm};
 use super::daemon::NixDaemonConn;
-use super::derivation::{downstream_placeholder, self_placeholder};
+use super::derivation::{downstream_placeholder, self_placeholder, sorted_srcs, structured_env};
 use crate::nix_encoding::{compress_hash, hex_lower, nix_base32_encode};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -232,37 +232,27 @@ fn farm_drv_json(entries: &[(String, String)], tools: &BuildTools) -> Result<ser
     }
     let script = format!(
         "set -e\n\
+         source \"$NIX_ATTRS_SH_FILE\"\n\
+         out=${{outputs[out]}}\n\
          {coreutils}/bin/mkdir -p \"$out\"\n\
-         read -r -a __targets <<< \"$crateOuts\"\n\
-         mapfile -t __names <<< \"$crateNames\"\n\
-         i=0\n\
-         while [ \"$i\" -lt \"${{#__targets[@]}}\" ]; do\n\
-           {coreutils}/bin/ln -s \"${{__targets[$i]}}\" \"$out/${{__names[$i]}}\"\n\
-           i=$((i+1))\n\
+         for i in \"${{!crateOuts[@]}}\"; do\n\
+           {coreutils}/bin/ln -s \"${{crateOuts[$i]}}\" \"$out/${{crateNames[$i]}}\"\n\
          done\n",
         coreutils = tools.coreutils_store,
     );
-    let mut env = serde_json::Map::new();
-    env.insert("out".into(), self_placeholder("out").into());
-    env.insert("preferLocalBuild".into(), "1".into());
-    let args = super::execve::bash_args(
-        script,
-        vec![
-            ("crateNames", names.join("\n")),
-            ("crateOuts", targets.join(" ")),
-        ],
-        &input_drvs,
-        &mut env,
-    )?;
     Ok(serde_json::json!({
         "name": "vendor",
         "system": tools.system,
         "builder": tools.bash_path,
-        "args": args,
+        "args": ["-c", script],
         "outputs": {"out": {"hashAlgo": "sha256", "method": "nar"}},
         "inputDrvs": input_drvs,
-        "inputSrcs": [tools.bash_store, tools.coreutils_store],
-        "env": env,
+        "inputSrcs": sorted_srcs([&tools.bash_store, &tools.coreutils_store]),
+        "env": structured_env(serde_json::json!({
+            "crateNames": names,
+            "crateOuts": targets,
+            "preferLocalBuild": true,
+        })),
     }))
 }
 

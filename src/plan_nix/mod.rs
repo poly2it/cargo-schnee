@@ -27,7 +27,7 @@ use aterm::{collect_drv_refs, compute_drv_store_path, serialize_derivation_aterm
 use daemon::NixDaemonConn;
 use derivation::{
     construct_derivation, downstream_placeholder, nix_derivation_add, nix_store_closure,
-    self_placeholder,
+    sorted_srcs, structured_env,
 };
 pub use realise::realise_unit_outputs;
 pub use target_selection::TargetSelection;
@@ -3047,11 +3047,10 @@ fn aggregator_drv_json(
         target_names.push(target_name.clone());
     }
 
-    // Aggregator build script: each root drv's realised output path
-    // arrives via `rootOuts` (space-separated).  Symlink each into
-    // `$out/root-N`.  Symlink rather than copy keeps the aggregator's
-    // NAR small and avoids file-mode quirks; consumers walk the
-    // symlinks transparently.
+    // Aggregator build script: symlink each root drv's realised output
+    // path into `$out/root-N`.  Symlink rather than copy keeps the
+    // aggregator's NAR small and avoids file-mode quirks; consumers walk
+    // the symlinks transparently.
     //
     // Alongside each symlink, write `$out/root-N.target_name` text
     // files carrying cargo's canonical target name as reported by
@@ -3060,19 +3059,14 @@ fn aggregator_drv_json(
     // has to guess the canonical filename from the per-unit hash-
     // suffixed output, eliminating the `_→-` translation flaw that
     // corrupts bins with genuinely underscored target names.
-    // `rootNames` is newline-separated so each entry can hold any
-    // character a target name can; target names never contain
-    // newlines.
     let mut script = format!(
         "set -e\n\
-         {coreutils}/bin/mkdir -p $out\n\
-         read -r -a __outs <<< \"$rootOuts\"\n\
-         mapfile -t __names <<< \"$rootNames\"\n\
-         i=0\n\
-         while [ \"$i\" -lt \"${{#__outs[@]}}\" ]; do\n\
-           {coreutils}/bin/ln -s \"${{__outs[$i]}}\" \"$out/root-$i\"\n\
-           printf '%s' \"${{__names[$i]}}\" > \"$out/root-$i.target_name\"\n\
-           i=$((i+1))\n\
+         source \"$NIX_ATTRS_SH_FILE\"\n\
+         out=${{outputs[out]}}\n\
+         {coreutils}/bin/mkdir -p \"$out\"\n\
+         for i in \"${{!rootOuts[@]}}\"; do\n\
+           {coreutils}/bin/ln -s \"${{rootOuts[$i]}}\" \"$out/root-$i\"\n\
+           printf '%s' \"${{rootNames[$i]}}\" > \"$out/root-$i.target_name\"\n\
          done\n",
         coreutils = coreutils_store
     );
@@ -3091,13 +3085,10 @@ fn aggregator_drv_json(
     }
     if !diagnostic_drvs.is_empty() {
         script.push_str(&format!(
-            "read -r -a __diags <<< \"$diagnosticOuts\"\n\
-             i=0\n\
-             while [ \"$i\" -lt \"${{#__diags[@]}}\" ]; do\n\
-               if [ -f \"${{__diags[$i]}}/diagnostics\" ]; then\n\
-                 while IFS= read -r __line || [ -n \"$__line\" ]; do printf '%s\\n' \"${{__line//{store}\\/{hash}-/{virtual}/}}\"; done < \"${{__diags[$i]}}/diagnostics\" > \"$out/diagnostics-$i\"\n\
+            "for i in \"${{!diagnosticOuts[@]}}\"; do\n\
+               if [ -f \"${{diagnosticOuts[$i]}}/diagnostics\" ]; then\n\
+                 while IFS= read -r __line || [ -n \"$__line\" ]; do printf '%s\\n' \"${{__line//{store}\\/{hash}-/{virtual}/}}\"; done < \"${{diagnosticOuts[$i]}}/diagnostics\" > \"$out/diagnostics-$i\"\n\
                fi\n\
-               i=$((i+1))\n\
              done\n",
             store = store_paths::store_dir().replace('/', "\\/"),
             hash = "[0-9a-z]".repeat(32),
@@ -3105,28 +3096,25 @@ fn aggregator_drv_json(
         ));
     }
 
-    let mut env = serde_json::Map::new();
-    env.insert("out".into(), self_placeholder("out").into());
-    env.insert("allowedReferences".into(), placeholders.join(" ").into());
-    env.insert("preferLocalBuild".into(), "1".into());
-    let mut vars = vec![
-        ("rootOuts", placeholders.join(" ")),
-        ("rootNames", target_names.join("\n")),
-    ];
+    let mut attrs = serde_json::json!({
+        "outputChecks": {"out": {"allowedReferences": placeholders}},
+        "preferLocalBuild": true,
+        "rootNames": target_names,
+        "rootOuts": placeholders,
+    });
     if !diagnostic_drvs.is_empty() {
-        vars.push(("diagnosticOuts", diagnostic_placeholders.join(" ")));
+        attrs["diagnosticOuts"] = diagnostic_placeholders.into();
     }
-    let args = execve::bash_args(script, vars, &input_drvs, &mut env)?;
 
     Ok(serde_json::json!({
         "name": format!("{}-{}-aggregator", pname, intent),
         "system": system,
         "builder": bash_path,
-        "args": args,
+        "args": ["-c", script],
         "outputs": {"out": {"hashAlgo": "sha256", "method": "nar"}},
         "inputDrvs": input_drvs,
-        "inputSrcs": [coreutils_store, bash_store],
-        "env": env,
+        "inputSrcs": sorted_srcs([coreutils_store, bash_store]),
+        "env": structured_env(attrs),
     }))
 }
 
@@ -3152,8 +3140,65 @@ mod tests {
             "/nix/store/22222222222222222222222222222222-coreutils",
         )
         .unwrap();
-        assert!(json["env"].get("allowSubstitutes").is_none());
-        assert_eq!(json["env"]["preferLocalBuild"], "1");
+        let attrs = structured_attrs(&json);
+        assert!(attrs.get("allowSubstitutes").is_none());
+        assert_eq!(attrs["preferLocalBuild"], true);
+    }
+
+    /// The attributes a derivation hands its builder as structured
+    /// attributes.
+    fn structured_attrs(json: &serde_json::Value) -> serde_json::Value {
+        serde_json::from_str(json["env"]["__json"].as_str().unwrap()).unwrap()
+    }
+
+    /// Without a daemon the aggregator goes through `nix derivation add`,
+    /// which must store its structured attributes at the path computed
+    /// here. Needs a Nix store.
+    #[test]
+    #[ignore]
+    fn aggregator_registers_through_the_cli_at_its_computed_path() {
+        let tools =
+            vendor_farm::BuildTools::from_path("x86_64-linux").expect("bash and coreutils on PATH");
+        let json = aggregator_drv_json(
+            "app",
+            "build",
+            &[],
+            &[],
+            "x86_64-linux",
+            &tools.bash_path,
+            &tools.bash_store,
+            &tools.coreutils_store,
+        )
+        .unwrap();
+        register_standalone(None, &json).unwrap();
+    }
+
+    /// The aggregator's `allowedReferences` is the one attribute Nix reads
+    /// that grows with the plan, and structured attributes keep it out of
+    /// the builder's environment as an output check.
+    #[test]
+    fn aggregator_allows_references_to_its_roots_only() {
+        let root = "/nix/store/00000000000000000000000000000000-app.drv".to_string();
+        let lib = "/nix/store/33333333333333333333333333333333-lib.drv".to_string();
+        let json = aggregator_drv_json(
+            "app",
+            "build",
+            &[(root.clone(), "app".to_string(), UnitKind::Compile)],
+            std::slice::from_ref(&lib),
+            "x86_64-linux",
+            "/nix/store/11111111111111111111111111111111-bash/bin/bash",
+            "/nix/store/11111111111111111111111111111111-bash",
+            "/nix/store/22222222222222222222222222222222-coreutils",
+        )
+        .unwrap();
+        assert_eq!(
+            json["env"].as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["__json", "out"]
+        );
+        assert_eq!(
+            structured_attrs(&json)["outputChecks"]["out"]["allowedReferences"],
+            serde_json::json!([downstream_placeholder(&root, "out").unwrap()])
+        );
     }
 
     /// The aggregator goes over the daemon like every unit, without a
@@ -3211,8 +3256,8 @@ mod tests {
         .unwrap();
         assert!(json["inputDrvs"].get(&lib).is_some());
         assert_eq!(
-            json["env"]["diagnosticOuts"],
-            downstream_placeholder(&lib, "out").unwrap()
+            structured_attrs(&json)["diagnosticOuts"],
+            serde_json::json!([downstream_placeholder(&lib, "out").unwrap()])
         );
         assert!(json["args"][1].as_str().unwrap().contains("diagnostics-$i"));
     }

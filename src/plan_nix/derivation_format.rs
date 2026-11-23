@@ -232,6 +232,10 @@ pub(super) struct PreNix232Derivation {
     #[serde(rename = "inputSrcs")]
     pub input_srcs: Vec<String>,
     pub outputs: BTreeMap<String, OutputSpec>,
+    /// The IR's `env.__json`, which Nix 2.30 and later take as an object of
+    /// its own and reject in `env`.
+    #[serde(rename = "structuredAttrs", skip_serializing_if = "Option::is_none")]
+    pub structured_attrs: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -248,6 +252,9 @@ pub(super) struct Nix232Derivation {
     #[serde(rename = "inputSrcs")]
     pub input_srcs: Vec<String>,
     pub outputs: BTreeMap<String, OutputSpec>,
+    /// See [`PreNix232Derivation::structured_attrs`].
+    #[serde(rename = "structuredAttrs", skip_serializing_if = "Option::is_none")]
+    pub structured_attrs: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -261,6 +268,9 @@ pub(super) struct Nix233Derivation {
     pub env: BTreeMap<String, String>,
     pub inputs: Nix233Inputs,
     pub outputs: BTreeMap<String, OutputSpec>,
+    /// See [`PreNix232Derivation::structured_attrs`].
+    #[serde(rename = "structuredAttrs", skip_serializing_if = "Option::is_none")]
+    pub structured_attrs: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -313,41 +323,61 @@ impl NixDerivation {
     ) -> Result<Self> {
         let parsed: InternalIr =
             serde_json::from_value(ir.clone()).context("Parsing internal IR derivation JSON")?;
+        let split_structured = |mut env: BTreeMap<String, String>| -> Result<_> {
+            let attrs = env
+                .remove("__json")
+                .map(|j| serde_json::from_str(&j))
+                .transpose()
+                .context("Parsing the structured attributes in env.__json")?;
+            Ok((env, attrs))
+        };
         Ok(match target {
-            TargetNix::PreNix232 => Self::PreNix232(PreNix232Derivation {
-                name: parsed.name,
-                system: parsed.system,
-                builder: parsed.builder,
-                args: parsed.args,
-                env: parsed.env,
-                input_drvs: parsed.input_drvs,
-                input_srcs: parsed.input_srcs,
-                outputs: parsed.outputs,
-            }),
-            TargetNix::Nix232 => Self::Nix232(Nix232Derivation {
-                name: parsed.name,
-                version: 3,
-                system: parsed.system,
-                builder: parsed.builder,
-                args: parsed.args,
-                env: parsed.env,
-                input_drvs: rebase_drv_keys(parsed.input_drvs, store),
-                input_srcs: rebase_srcs(parsed.input_srcs, store),
-                outputs: parsed.outputs,
-            }),
-            TargetNix::Nix233 => Self::Nix233(Nix233Derivation {
-                name: parsed.name,
-                version: 4,
-                system: parsed.system,
-                builder: parsed.builder,
-                args: parsed.args,
-                env: parsed.env,
-                inputs: Nix233Inputs {
-                    drvs: rebase_drv_keys(parsed.input_drvs, store),
-                    srcs: rebase_srcs(parsed.input_srcs, store),
-                },
-                outputs: parsed.outputs,
-            }),
+            TargetNix::PreNix232 => {
+                let (env, structured_attrs) = split_structured(parsed.env)?;
+                Self::PreNix232(PreNix232Derivation {
+                    name: parsed.name,
+                    system: parsed.system,
+                    builder: parsed.builder,
+                    args: parsed.args,
+                    env,
+                    input_drvs: parsed.input_drvs,
+                    input_srcs: parsed.input_srcs,
+                    outputs: parsed.outputs,
+                    structured_attrs,
+                })
+            }
+            TargetNix::Nix232 => {
+                let (env, structured_attrs) = split_structured(parsed.env)?;
+                Self::Nix232(Nix232Derivation {
+                    name: parsed.name,
+                    version: 3,
+                    system: parsed.system,
+                    builder: parsed.builder,
+                    args: parsed.args,
+                    env,
+                    input_drvs: rebase_drv_keys(parsed.input_drvs, store),
+                    input_srcs: rebase_srcs(parsed.input_srcs, store),
+                    outputs: parsed.outputs,
+                    structured_attrs,
+                })
+            }
+            TargetNix::Nix233 => {
+                let (env, structured_attrs) = split_structured(parsed.env)?;
+                Self::Nix233(Nix233Derivation {
+                    name: parsed.name,
+                    version: 4,
+                    system: parsed.system,
+                    builder: parsed.builder,
+                    args: parsed.args,
+                    env,
+                    inputs: Nix233Inputs {
+                        drvs: rebase_drv_keys(parsed.input_drvs, store),
+                        srcs: rebase_srcs(parsed.input_srcs, store),
+                    },
+                    outputs: parsed.outputs,
+                    structured_attrs,
+                })
+            }
         })
     }
 }
@@ -520,6 +550,32 @@ mod tests {
     /// The v4 fixture distributed in the Nix test suite at
     /// `src/json-schema-checks/derivation/simple-derivation.json` carries
     /// the canonical top-level key set. Pin our v4 output against it.
+    /// Nix 2.30 and later reject `__json` in `env` and take structured
+    /// attributes as an object of their own.
+    #[test]
+    fn structured_attrs_leave_env() {
+        let store = StoreDir::new("/nix/store");
+        let mut structured = ir("/nix/store");
+        structured["env"]["__json"] = json!(r#"{"rootOuts":["/x"]}"#);
+        for target in [TargetNix::PreNix232, TargetNix::Nix232, TargetNix::Nix233] {
+            let drv = NixDerivation::from_ir(&structured, target, &store).unwrap();
+            let v = serde_json::to_value(drv).unwrap();
+            assert_eq!(v["env"], json!({"out": "placeholder"}), "{target:?}");
+            assert_eq!(
+                v["structuredAttrs"],
+                json!({"rootOuts": ["/x"]}),
+                "{target:?}"
+            );
+        }
+        let plain = NixDerivation::from_ir(&ir("/nix/store"), TargetNix::Nix233, &store).unwrap();
+        assert!(
+            serde_json::to_value(plain)
+                .unwrap()
+                .get("structuredAttrs")
+                .is_none()
+        );
+    }
+
     #[test]
     fn nix233_top_level_keys_match_upstream_schema() {
         let store = StoreDir::new("/nix/store");

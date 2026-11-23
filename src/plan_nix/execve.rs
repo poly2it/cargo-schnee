@@ -1,5 +1,5 @@
-//! Bash invocations for builders whose script or variables can outgrow one
-//! `execve` string.
+//! Bash invocations for unit builders whose script can outgrow one `execve`
+//! string.
 //!
 //! Linux refuses an argument or environment string of `MAX_ARG_STRLEN`
 //! bytes or more with `E2BIG`. What counts is the length after the store
@@ -20,49 +20,26 @@ pub(super) const MAX_ARG_STRLEN: usize = 32 * 4096;
 /// Room for an attribute name, the `=` and the NUL next to a piece.
 const PIECE_BUDGET: usize = MAX_ARG_STRLEN - 64;
 
-/// Bash's arguments for running `script` with each of `vars` set, adding
-/// to `env` whatever has to travel as derivation attributes.
-///
-/// A variable that fits becomes one attribute of its own name. A longer
-/// one is split into `<name>Part<i>` attributes that the script joins into
-/// a shell variable and unsets first, so `vars` holds only values the
-/// script reads itself, never ones a child process must inherit. A script
-/// that fits is passed to `-c` as it is. A longer one goes into
-/// `schneeScript<i>` attributes, which the `-c` program joins and unsets
-/// before it evaluates the result, so that rustc does not inherit them.
+/// Bash's arguments for running `script`. A script that fits is passed to
+/// `-c` as it is. A longer one goes into `schneeScript<i>` attributes of
+/// `env`, which the `-c` program joins and unsets before it evaluates the
+/// result, so that rustc does not inherit them.
 ///
 /// The script cannot move into a store file, because the store rewrites
 /// placeholders only in the builder, the arguments and the environment.
-pub(super) fn bash_args(
-    script: String,
-    vars: Vec<(&str, String)>,
-    input_drvs: &Map,
-    env: &mut Map,
-) -> Result<Vec<String>> {
+/// Structured attributes would lift the limit too, but every unit would
+/// then have to export its compiler environment from `.attrs.sh`.
+pub(super) fn bash_args(script: String, input_drvs: &Map, env: &mut Map) -> Result<Vec<String>> {
     let resolved = resolved_placeholder_lens(input_drvs.keys())?;
-    let mut prelude = String::new();
-    for (name, value) in vars {
-        if name.len() + "=".len() + resolved_len(&value, &resolved) < MAX_ARG_STRLEN {
-            env.insert(name.into(), value.into());
-            continue;
-        }
-        let parts = spread(&format!("{name}Part"), &value, &resolved, env)?;
-        prelude.push_str(&format!(
-            "{name}=\"{}\"; unset {}\n",
-            joined(&parts),
-            parts.join(" ")
-        ));
-    }
-    let script = prelude + &script;
     if resolved_len(&script, &resolved) < MAX_ARG_STRLEN {
         return Ok(vec!["-c".into(), script]);
     }
     let parts = spread("schneeScript", &script, &resolved, env)?;
+    let joined: String = parts.iter().map(|n| format!("${n}")).collect();
     Ok(vec![
         "-c".into(),
         format!(
-            "__schnee_script=\"{}\"; unset {}; eval \"$__schnee_script\"",
-            joined(&parts),
+            "__schnee_script=\"{joined}\"; unset {}; eval \"$__schnee_script\"",
             parts.join(" ")
         ),
     ])
@@ -89,10 +66,6 @@ fn spread(
             Ok(name)
         })
         .collect()
-}
-
-fn joined(names: &[String]) -> String {
-    names.iter().map(|n| format!("${n}")).collect()
 }
 
 /// The length of the realised output path that replaces each input
@@ -168,34 +141,86 @@ pub(super) mod testing {
         crate::plan_nix::realise::resolve(json, &inputs).unwrap()
     }
 
-    /// Panics unless every argument and environment string of the resolved
-    /// `json` fits one `execve` string.
+    /// The variables Nix sets for the builder of the resolved `json`, with
+    /// `$out` at `out`. A builder with structured attributes gets the paths
+    /// of `.attrs.sh` and `.attrs.json` in `dir` instead of its attributes,
+    /// written as Nix's `StructuredAttrs::writeShell` writes them.
+    fn builder_env(resolved: &serde_json::Value, out: &Path, dir: &Path) -> Vec<(String, String)> {
+        let env = resolved["env"].as_object().unwrap();
+        let out = out.to_string_lossy().into_owned();
+        let Some(attrs) = env.get("__json") else {
+            return env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+                .chain([("out".to_string(), out)])
+                .collect();
+        };
+        let mut attrs: serde_json::Value = serde_json::from_str(attrs.as_str().unwrap()).unwrap();
+        attrs["outputs"] = serde_json::json!({"out": out});
+        let quote = |v: &serde_json::Value| match v {
+            serde_json::Value::String(s) => Some(format!("'{}'", s.replace('\'', "'\\''"))),
+            serde_json::Value::Bool(b) => Some(if *b { "1" } else { "" }.to_string()),
+            _ => None,
+        };
+        let mut sh = String::new();
+        for (key, value) in attrs.as_object().unwrap() {
+            if let Some(q) = quote(value) {
+                sh.push_str(&format!("declare {key}={q}\n"));
+            } else if let Some(items) = value.as_array() {
+                let items: Option<Vec<String>> = items.iter().map(quote).collect();
+                if let Some(items) = items {
+                    let items: String = items.iter().map(|q| format!("{q} ")).collect();
+                    sh.push_str(&format!("declare -a {key}=({items})\n"));
+                }
+            } else if let Some(entries) = value.as_object() {
+                let entries: Option<String> = entries
+                    .iter()
+                    .map(|(k, v)| Some(format!("['{k}']={} ", quote(v)?)))
+                    .collect();
+                if let Some(entries) = entries {
+                    sh.push_str(&format!("declare -A {key}=({entries})\n"));
+                }
+            }
+        }
+        let sh_file = dir.join(".attrs.sh");
+        let json_file = dir.join(".attrs.json");
+        std::fs::write(&sh_file, sh).unwrap();
+        std::fs::write(&json_file, attrs.to_string()).unwrap();
+        vec![
+            (
+                "NIX_ATTRS_SH_FILE".into(),
+                sh_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "NIX_ATTRS_JSON_FILE".into(),
+                json_file.to_string_lossy().into_owned(),
+            ),
+        ]
+    }
+
+    /// Panics unless every argument and environment string Nix would pass
+    /// the resolved builder of `json` fits one `execve` string.
     pub(in crate::plan_nix) fn assert_fits_execve(json: &serde_json::Value) {
         let resolved = resolved(json);
+        let dir = tempfile::tempdir().unwrap();
         let args = resolved["args"]
             .as_array()
             .unwrap()
             .iter()
             .map(|a| a.as_str().unwrap().to_string());
-        let env = resolved["env"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap()));
+        let env = builder_env(&resolved, &dir.path().join("out"), dir.path())
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"));
         for s in args.chain(env) {
             assert!(s.len() < MAX_ARG_STRLEN, "{} bytes: {}…", s.len(), &s[..80]);
         }
     }
 
     /// Run the resolved builder of `json` with `$out` at `out` and nothing
-    /// else in its environment.
+    /// else in its environment, as Nix would.
     pub(in crate::plan_nix) fn run_resolved(json: &serde_json::Value, out: &Path) -> Output {
         let resolved = resolved(json);
-        let env = resolved["env"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str().unwrap()));
+        let dir = tempfile::tempdir().unwrap();
         Command::new(resolved["builder"].as_str().unwrap())
             .args(
                 resolved["args"]
@@ -205,8 +230,7 @@ pub(super) mod testing {
                     .map(|a| a.as_str().unwrap()),
             )
             .env_clear()
-            .envs(env)
-            .env("out", out)
+            .envs(builder_env(&resolved, out, dir.path()))
             .output()
             .unwrap()
     }
@@ -220,23 +244,14 @@ mod tests {
         format!("/nix/store/{}-{name}.drv", "d".repeat(32))
     }
 
-    /// A script that fits keeps its `-c` form and a variable that fits
-    /// keeps its name, so the derivation does not move.
+    /// A script that fits keeps its `-c` form, so the derivation does not
+    /// move.
     #[test]
-    fn fitting_builder_is_unchanged() {
+    fn fitting_script_is_unchanged() {
         let mut env = Map::new();
-        let args = bash_args(
-            "echo $a".into(),
-            vec![("a", "1".into())],
-            &Map::new(),
-            &mut env,
-        )
-        .unwrap();
-        assert_eq!(args, ["-c", "echo $a"]);
-        assert_eq!(
-            env,
-            serde_json::json!({"a": "1"}).as_object().unwrap().clone()
-        );
+        let args = bash_args("echo hi".into(), &Map::new(), &mut env).unwrap();
+        assert_eq!(args, ["-c", "echo hi"]);
+        assert!(env.is_empty());
     }
 
     #[test]
