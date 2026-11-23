@@ -29,8 +29,10 @@ const SYS_PKG_CONFIG_ENVS: &[(&str, &str, &str)] = &[
     ("zstd", "ZSTD_SYS_USE_PKG_CONFIG", "libzstd"),
 ];
 
-/// Keys of the build-script-run units whose `cargo:rustc-link-lib` and
-/// `cargo:rustc-link-search` directives reach `unit`'s linker.
+/// Keys of the build-script-run units whose `cargo:rustc-link-search`
+/// directives reach `unit`'s linker. Their `cargo:rustc-link-lib` ones do
+/// not: rustc records each library in the rlib of the crate whose build
+/// script named it, and bundles a static one into it.
 ///
 /// Cargo passes a linker only the directives printed by build scripts of the
 /// same compile kind.  `all_dep_keys` crosses that boundary, because a proc
@@ -923,23 +925,28 @@ pub(super) fn build_compile_script(
         && let Some(bs_drv) = dep_drv_map.get(bs_key)
     {
         let bs_placeholder = downstream_placeholder(bs_drv, "out")?;
+        let link_lib = if unit.passes_link_libs {
+            r#"cargo:rustc-link-lib=*) EXTRA_ARGS="$EXTRA_ARGS -l ${line#cargo:rustc-link-lib=}" ;; "#
+        } else {
+            ""
+        };
         // Read cargo: directives from own build script output
         script.push_str(&format!(
-            r#"export OUT_DIR={ph}/out_dir && if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-cfg=*) EXTRA_ARGS="$EXTRA_ARGS --cfg ${{line#cargo:rustc-cfg=}}" ;; cargo:rustc-env=*) kv="${{line#cargo:rustc-env=}}"; v="${{kv#*=}}"; export "${{kv%%=*}}=$v"; {env_remap};; cargo:rustc-link-lib=*) EXTRA_ARGS="$EXTRA_ARGS -l ${{line#cargo:rustc-link-lib=}}" ;; cargo:rustc-link-search=*) EXTRA_ARGS="$EXTRA_ARGS -L ${{line#cargo:rustc-link-search=}}" ;; esac; done < {ph}/output; fi && "#,
+            r#"export OUT_DIR={ph}/out_dir && if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-cfg=*) EXTRA_ARGS="$EXTRA_ARGS --cfg ${{line#cargo:rustc-cfg=}}" ;; cargo:rustc-env=*) kv="${{line#cargo:rustc-env=}}"; v="${{kv#*=}}"; export "${{kv%%=*}}=$v"; {env_remap};; {link_lib}cargo:rustc-link-search=*) EXTRA_ARGS="$EXTRA_ARGS -L ${{line#cargo:rustc-link-search=}}" ;; esac; done < {ph}/output; fi && "#,
             ph = bs_placeholder,
             env_remap = super::references::rustc_env_remap(&super::store_paths::store_dir()),
         ));
     }
 
-    // For linking: read `cargo:rustc-link-lib` and `cargo:rustc-link-search`
-    // from the transitive dependencies of this unit's own compile kind, which
-    // is the set cargo propagates to the final linker invocation.
+    // For linking: read `cargo:rustc-link-search` from the transitive
+    // dependencies of this unit's own compile kind, which is the set cargo
+    // propagates to the final linker invocation.
     if unit.needs_linker {
         for bs_key in linked_build_script_keys(unit, units, key_to_idx) {
             if let Some(bs_drv) = dep_drv_map.get(bs_key) {
                 let bs_placeholder = downstream_placeholder(bs_drv, "out")?;
                 script.push_str(&format!(
-                    r#"if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-link-lib=*) EXTRA_ARGS="$EXTRA_ARGS -l ${{line#cargo:rustc-link-lib=}}" ;; cargo:rustc-link-search=*) EXTRA_ARGS="$EXTRA_ARGS -L ${{line#cargo:rustc-link-search=}}" ;; esac; done < {ph}/output; fi && "#,
+                    r#"if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-link-search=*) EXTRA_ARGS="$EXTRA_ARGS -L ${{line#cargo:rustc-link-search=}}" ;; esac; done < {ph}/output; fi && "#,
                     ph = bs_placeholder,
                 ));
             }
@@ -1831,6 +1838,7 @@ mod tests {
             cargo_envs: vec![("CARGO_PKG_NAME".into(), name.into())],
             extra_filename: "-abc123".into(),
             needs_linker: false,
+            passes_link_libs: true,
             is_local,
             links: None,
             links_dep_keys: Vec::new(),
@@ -2413,6 +2421,7 @@ mod tests {
             cargo_envs: vec![("CARGO_PKG_NAME".into(), name.into())],
             extra_filename: "-abc123".into(),
             needs_linker: true,
+            passes_link_libs: true,
             is_local: true,
             links: None,
             links_dep_keys: Vec::new(),
@@ -2907,6 +2916,39 @@ mod tests {
             &test_policy(),
         )
         .unwrap()
+    }
+
+    /// Cargo hands a build script's `cargo:rustc-link-lib` directives to the
+    /// package's library only, and its binary links them through the rlib.
+    /// Its `cargo:rustc-link-search` directories reach both.
+    #[test]
+    fn binary_of_a_library_package_links_its_build_script_libraries_through_the_rlib() {
+        let mut units = build_script_units(&[]);
+        let mut bin = unit_of_kind("my-bin", UnitKind::Compile);
+        bin.crate_types = vec!["bin".into()];
+        bin.needs_linker = true;
+        bin.build_script_dep = Some("my-lib-bsr".into());
+        units.push(bin);
+        let script = |units: &[NixUnit]| {
+            drv_of(units, 2, &[])["args"][1]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        units[2].passes_link_libs = false;
+        let without_lib = script(&units);
+        assert!(
+            !without_lib.contains("cargo:rustc-link-lib="),
+            "{without_lib}"
+        );
+        assert!(
+            without_lib.contains("cargo:rustc-link-search="),
+            "{without_lib}"
+        );
+
+        units[2].passes_link_libs = true;
+        assert!(script(&units).contains("cargo:rustc-link-lib="));
     }
 
     /// A `-sys` crate that can build its library from bundled sources is

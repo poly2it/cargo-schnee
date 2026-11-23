@@ -296,6 +296,11 @@ pub struct NixUnit {
     pub(crate) extra_filename: String,
     /// Whether this unit needs a linker (proc-macro, bin, cdylib, dylib)
     pub(crate) needs_linker: bool,
+    /// Whether rustc gets the `cargo:rustc-link-lib` directives of this
+    /// unit's own build script. Cargo passes them to the package's library,
+    /// or to every target of a package without one. Every other unit links
+    /// the libraries through the rlib that rustc bundled them into.
+    pub(crate) passes_link_libs: bool,
     /// Whether this is a local (project) crate vs a dependency
     pub(crate) is_local: bool,
     /// The package's `links` value (e.g. "openssl" for openssl-sys)
@@ -1518,6 +1523,7 @@ mod slice_tests {
             cargo_envs: vec![],
             extra_filename: String::new(),
             needs_linker: false,
+            passes_link_libs: true,
             is_local,
             links: None,
             links_dep_keys: vec![],
@@ -1814,6 +1820,7 @@ mod unit_setup_tests {
             cargo_envs: vec![("CARGO_PKG_NAME".into(), pkg.into())],
             extra_filename: String::new(),
             needs_linker: false,
+            passes_link_libs: true,
             is_local,
             links: None,
             links_dep_keys: vec![],
@@ -3527,6 +3534,7 @@ mod narrow_tests {
             cargo_envs: vec![("CARGO_PKG_NAME".to_string(), pkg.to_string())],
             extra_filename: String::new(),
             needs_linker: false,
+            passes_link_libs: true,
             is_local: true,
             links: None,
             links_dep_keys: vec![],

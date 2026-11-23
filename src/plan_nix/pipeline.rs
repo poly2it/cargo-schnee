@@ -540,6 +540,7 @@ mod tests {
             "cargo_envs": [],
             "extra_filename": "-0",
             "needs_linker": crate_type != "lib",
+            "passes_link_libs": true,
             "is_local": false,
             "links": null,
             "links_dep_keys": [],

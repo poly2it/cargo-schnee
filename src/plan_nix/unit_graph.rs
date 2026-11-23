@@ -470,6 +470,8 @@ pub(super) fn extract_units_from_bcx(
             cargo_envs,
             extra_filename,
             needs_linker,
+            passes_link_libs: unit.target.is_lib()
+                || !unit.pkg.targets().iter().any(|t| t.is_lib()),
             is_local: unit.pkg.package_id().source_id().is_path(),
             links: unit.pkg.manifest().links().map(|s| s.to_string()),
             links_dep_keys,
@@ -1427,6 +1429,7 @@ mod tests {
             ],
             extra_filename,
             needs_linker: false,
+            passes_link_libs: true,
             is_local: false,
             links: None,
             links_dep_keys: Vec::new(),

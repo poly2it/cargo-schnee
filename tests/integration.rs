@@ -671,6 +671,28 @@ fn fixture_link_attribute_finds_library_path() {
     assert!(String::from_utf8_lossy(&run.stdout).starts_with("openssl="));
 }
 
+/// A dependency's build script links its archive with `+whole-archive`.
+/// rustc bundles the archive into the dependency's rlib, so the binary must
+/// get only the dependency's search path, as Cargo does, or the archive is
+/// linked twice and its symbols are defined twice.
+#[test]
+#[ignore]
+fn fixture_whole_archive_dependency_links_once() {
+    let fixture_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/whole-archive-dep");
+    clean_target(&fixture_dir);
+    run_schnee_build(&fixture_dir.join("Cargo.toml"));
+    let run = Command::new(fixture_dir.join("target/debug/app"))
+        .output()
+        .expect("Failed to run built binary");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
+}
+
 #[test]
 #[ignore]
 fn fixture_cross_compile_aarch64() {
