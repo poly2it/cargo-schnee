@@ -25,12 +25,25 @@ fn main() {
     )
     .unwrap();
     let mut args: Vec<String> = ["-c", "-g", "-fPIC"].map(String::from).to_vec();
-    args.extend(env::var("CFLAGS").unwrap_or_default().split_whitespace().map(String::from));
-    args.extend([format!("{out_str}/native.c"), "-o".into(), format!("{out_str}/native.o")]);
+    args.extend(
+        env::var("CFLAGS")
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(String::from),
+    );
+    args.extend([
+        format!("{out_str}/native.c"),
+        "-o".into(),
+        format!("{out_str}/native.o"),
+    ]);
     run("cc", &args);
     run(
         "ar",
-        &["rcs".into(), format!("{out_str}/libnative.a"), format!("{out_str}/native.o")],
+        &[
+            "rcs".into(),
+            format!("{out_str}/libnative.a"),
+            format!("{out_str}/native.o"),
+        ],
     );
     println!("cargo:rustc-link-search=native={out_str}");
     println!("cargo:rustc-link-lib=static=native");
