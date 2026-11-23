@@ -221,8 +221,8 @@ pub(super) fn construct_derivation(
     // pkg-config-packages` lets reach pkg-config.
     pkg_config_packages: &[String],
     passthru_envs: &[(String, String)],
-    win_sdk_lib_dirs: &[String],
-    win_sdk_closure: &[String],
+    native_lib_dirs: &[String],
+    native_lib_closure: &[String],
     src_store: &str,
     document_private_items: bool,
     passthru_closure: &[String],
@@ -336,7 +336,7 @@ pub(super) fn construct_derivation(
             &coreutils_bin_dir,
             cc_bin_dir,
             target,
-            win_sdk_lib_dirs,
+            native_lib_dirs,
             if use_clippy { clippy_lint_args } else { &[] },
             &rustc_remaps,
             path_prefix_remaps,
@@ -478,9 +478,8 @@ pub(super) fn construct_derivation(
             input_srcs.insert(path.clone());
         }
     }
-    // Windows SDK closure for MSVC linking
-    if unit.needs_linker && !unit.for_host && !win_sdk_closure.is_empty() {
-        for path in win_sdk_closure {
+    if links_for_target(unit, target) {
+        for path in native_lib_closure {
             input_srcs.insert(path.clone());
         }
     }
@@ -674,6 +673,16 @@ fn target_args(unit: &NixUnit, target: &TargetConfig) -> Vec<String> {
     }
 }
 
+/// Whether `unit` links an artefact for the target, which is what the
+/// native library directories are for. Build scripts and proc macros link
+/// for the host, and a native build marks every unit as a host unit.
+fn links_for_target(unit: &NixUnit, target: &TargetConfig) -> bool {
+    unit.needs_linker
+        && unit.kind != UnitKind::BuildScriptCompile
+        && !is_proc_macro(unit)
+        && !(target.is_cross() && unit.for_host)
+}
+
 fn is_proc_macro(unit: &NixUnit) -> bool {
     unit.crate_types.iter().any(|ct| ct == "proc-macro")
 }
@@ -742,7 +751,7 @@ pub(super) fn build_compile_script(
     coreutils_bin_dir: &str,
     cc_bin_dir: &str,
     target: &TargetConfig,
-    win_sdk_lib_dirs: &[String],
+    native_lib_dirs: &[String],
     // Extra rustc / clippy-driver flags appended after every other
     // arg.  Used to forward post-`--` clippy lint flags such as
     // `--deny warnings`; empty for normal compile units.
@@ -790,17 +799,18 @@ pub(super) fn build_compile_script(
                 // cross-compiling from Linux.
                 parts.push("-C".into());
                 parts.push("target-feature=+crt-static".into());
-                // Add Windows SDK library search paths
-                for lib_dir in win_sdk_lib_dirs {
-                    parts.push("-L".into());
-                    parts.push(format!("native={}", lib_dir));
-                }
             } else {
                 // GNU: use {triple}-gcc
                 let linker = format!("{}/{}-gcc", cc_bin_dir, target.target_triple);
                 parts.push("-C".into());
                 parts.push(format!("linker={}", linker));
             }
+        }
+    }
+    if links_for_target(unit, target) {
+        for lib_dir in native_lib_dirs {
+            parts.push("-L".into());
+            parts.push(format!("native={}", lib_dir));
         }
     }
 

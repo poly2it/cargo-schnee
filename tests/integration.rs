@@ -628,6 +628,49 @@ fn fixture_pkg_config_links_through_build_script_output() {
     );
 }
 
+/// A crate links a system library through `#[link]` alone, with no build
+/// script naming a search path, as `odbc-sys` does on Linux. The linking
+/// unit finds it on the `LIBRARY_PATH` that `buildPackage` exports from
+/// `buildInputs`. Needs `PKG_CONFIG_PATH` to name OpenSSL, as the
+/// development shell does, to find the library directory.
+#[test]
+#[ignore]
+fn fixture_link_attribute_finds_library_path() {
+    let fixture_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/link-attribute");
+    let libdir = Command::new("pkg-config")
+        .args(["--variable=libdir", "openssl"])
+        .output()
+        .expect("Failed to run pkg-config");
+    let libdir = String::from_utf8(libdir.stdout).unwrap().trim().to_string();
+    assert!(
+        libdir.starts_with("/nix/store/"),
+        "OpenSSL libdir: {libdir:?}"
+    );
+
+    clean_target(&fixture_dir);
+    let output = Command::new(cargo_schnee_bin())
+        .args(["schnee", "build", "--manifest-path"])
+        .arg(fixture_dir.join("Cargo.toml"))
+        .env("LIBRARY_PATH", &libdir)
+        .output()
+        .expect("Failed to execute cargo-schnee");
+    assert!(
+        output.status.success(),
+        "build failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run = Command::new(fixture_dir.join("target/debug/link-attribute"))
+        .output()
+        .expect("Failed to run built binary");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).starts_with("openssl="));
+}
+
 #[test]
 #[ignore]
 fn fixture_cross_compile_aarch64() {

@@ -913,6 +913,15 @@ Other supported attributes include `rustToolchain`, `target`, `buildInputs`,
 rejected with an error. Tests run through `lib.testPackage` instead of
 `doCheck`.
 
+#### `buildInputs`
+
+`buildInputs` reaches the per-crate derivations in two ways. A build script
+that can run pkg-config sees `PKG_CONFIG_PATH` over every input's `.pc` files.
+A unit that links a binary, test or shared library for the target searches
+the `lib` directory of every input through `-L native=`, so a crate that names
+its library only through `#[link(name = "…")]`, with no build script, still
+links. In a devshell, set `LIBRARY_PATH` to the same directories.
+
 #### `env`
 
 `env` is an attribute set of environment variables injected into the

@@ -2320,6 +2320,30 @@ pub fn run_plan_nix(
         (Vec::new(), None)
     };
 
+    // `buildPackage` exports `LIBRARY_PATH` from `buildInputs`. A crate that
+    // names its library only through `#[link]`, with no build script to
+    // point the linker at it, links against these. A directory outside the
+    // store cannot reach the sandbox, so it is left out.
+    let store_dir = store_paths::store_dir();
+    let library_path = std::env::var("LIBRARY_PATH").unwrap_or_default();
+    let native_lib_dirs: Vec<String> = win_sdk_lib_dirs
+        .into_iter()
+        .chain(
+            library_path
+                .split(':')
+                .filter(|d| store_paths::store_path_of(d, &store_dir).is_some())
+                .map(String::from),
+        )
+        .collect();
+    let mut native_lib_stores: Vec<String> = win_sdk_store.into_iter().collect();
+    for dir in &native_lib_dirs {
+        if let Some(store) = store_paths::store_path_of(dir, &store_dir)
+            && !native_lib_stores.iter().any(|s| s == store)
+        {
+            native_lib_stores.push(store.to_string());
+        }
+    }
+
     // Collect system build environment for -sys build scripts.
     let pkg_config_path_env = {
         let for_target = std::env::var("PKG_CONFIG_PATH_FOR_TARGET").unwrap_or_default();
@@ -2362,10 +2386,10 @@ pub fn run_plan_nix(
     if target.is_cross() && target_cc_store != host_cc_store {
         closure_store_paths.push(target_cc_store.clone());
     }
-    if let Some(ref sdk_store) = win_sdk_store
-        && !closure_store_paths.contains(sdk_store)
-    {
-        closure_store_paths.push(sdk_store.clone());
+    for store in &native_lib_stores {
+        if !closure_store_paths.contains(store) {
+            closure_store_paths.push(store.clone());
+        }
     }
     // PKG_CONFIG_PATH entries
     let mut sys_store_roots: Vec<String> = Vec::new();
@@ -2538,10 +2562,14 @@ pub fn run_plan_nix(
         .get(&target_cc_store)
         .cloned()
         .unwrap_or_default();
-    let win_sdk_closure: Vec<String> = win_sdk_store
-        .as_ref()
-        .and_then(|s| closure_cache.get(s).cloned())
-        .unwrap_or_default();
+    let mut native_lib_closure: Vec<String> = Vec::new();
+    for store in &native_lib_stores {
+        for p in closure_cache.get(store).into_iter().flatten() {
+            if !native_lib_closure.contains(p) {
+                native_lib_closure.push(p.clone());
+            }
+        }
+    }
 
     let mut sys_build_closure: Vec<String> = Vec::new();
     for root in &sys_store_roots {
@@ -2734,8 +2762,8 @@ pub fn run_plan_nix(
                 &custom_sys_env,
                 &pkg_config_packages,
                 passthru_envs,
-                &win_sdk_lib_dirs,
-                &win_sdk_closure,
+                &native_lib_dirs,
+                &native_lib_closure,
                 &unit_src_store[i],
                 document_private_items,
                 &passthru_closure,
