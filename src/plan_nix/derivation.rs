@@ -499,16 +499,111 @@ pub(super) fn construct_derivation(
     let mut input_srcs_vec: Vec<String> = input_srcs.into_iter().collect();
     input_srcs_vec.sort();
 
+    let args = builder_args(script, &input_drvs, &mut env)?;
+
     Ok(serde_json::json!({
         "name": unit.drv_name,
         "system": system,
         "builder": bash_path,
-        "args": ["-c", script],
+        "args": args,
         "env": env,
         "inputDrvs": input_drvs,
         "inputSrcs": input_srcs_vec,
         "outputs": { "out": { "hashAlgo": "sha256", "method": "nar" } }
     }))
+}
+
+/// The size in bytes, terminating NUL included, past which Linux refuses
+/// a single `execve` argument or environment string with `E2BIG`.
+const MAX_ARG_STRLEN: usize = 32 * 4096;
+
+/// Bash's arguments for running `script`. A script that fits one `execve`
+/// string once the store has rewritten the placeholders of `input_drvs` is
+/// passed to `-c` as it is, so its derivation keeps its path. A longer one
+/// goes into `schneeScript<i>` attributes of `env`, which the `-c` program
+/// joins and unsets before it evaluates the result, so that rustc does not
+/// inherit them.
+///
+/// The script cannot move into a store file, because the store rewrites
+/// placeholders only in the builder, the arguments and the environment.
+fn builder_args(
+    script: String,
+    input_drvs: &serde_json::Map<String, serde_json::Value>,
+    env: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<String>> {
+    let resolved = resolved_placeholder_lens(input_drvs.keys())?;
+    if resolved_len(&script, &resolved) < MAX_ARG_STRLEN {
+        return Ok(vec!["-c".into(), script]);
+    }
+    // Leaves room for the attribute name, the `=` and the NUL.
+    let budget = MAX_ARG_STRLEN - 64;
+    let chunks = split_at_spaces(&script, &resolved, budget)?;
+    let names: Vec<String> = (0..chunks.len())
+        .map(|i| format!("schneeScript{i}"))
+        .collect();
+    let joined: String = names.iter().map(|n| format!("${n}")).collect();
+    for (name, chunk) in names.iter().zip(chunks) {
+        env.insert(name.clone(), serde_json::Value::String(chunk));
+    }
+    Ok(vec![
+        "-c".into(),
+        format!(
+            "__schnee_script=\"{joined}\"; unset {}; eval \"$__schnee_script\"",
+            names.join(" ")
+        ),
+    ])
+}
+
+/// The length of the realised output path that replaces each input
+/// derivation's placeholder.
+fn resolved_placeholder_lens<'a>(
+    drvs: impl Iterator<Item = &'a String>,
+) -> Result<HashMap<String, usize>> {
+    let store_dir = super::store_paths::store_dir();
+    drvs.map(|drv| {
+        let name = drv
+            .rsplit('/')
+            .next()
+            .and_then(|base| base.get(33..))
+            .with_context(|| format!("malformed derivation path {drv}"))?;
+        let name = name.strip_suffix(".drv").unwrap_or(name);
+        let path_len = store_dir.len() + "/".len() + 32 + "-".len() + name.len();
+        Ok((downstream_placeholder(drv, "out")?, path_len))
+    })
+    .collect()
+}
+
+/// The length of `s` once every placeholder in `resolved` is rewritten.
+fn resolved_len(s: &str, resolved: &HashMap<String, usize>) -> usize {
+    const PLACEHOLDER_LEN: usize = 53;
+    s.match_indices('/')
+        .filter_map(|(i, _)| resolved.get(s.get(i..i + PLACEHOLDER_LEN)?))
+        .fold(s.len(), |len, path_len| len - PLACEHOLDER_LEN + path_len)
+}
+
+/// `script` split after spaces into pieces that each resolve to fewer than
+/// `budget` bytes. A placeholder holds no space, so no piece cuts one.
+fn split_at_spaces(
+    script: &str,
+    resolved: &HashMap<String, usize>,
+    budget: usize,
+) -> Result<Vec<String>> {
+    let mut chunks = vec![String::new()];
+    let mut chunk_len = 0;
+    for word in script.split_inclusive(' ') {
+        let word_len = resolved_len(word, resolved);
+        anyhow::ensure!(
+            word_len < budget,
+            "a {word_len} byte word of a builder script exceeds the {budget} byte execve limit"
+        );
+        if chunk_len + word_len >= budget {
+            chunks.push(String::new());
+            chunk_len = 0;
+        }
+        chunks.last_mut().expect("starts non-empty").push_str(word);
+        chunk_len += word_len;
+    }
+    Ok(chunks)
 }
 
 /// Whether Bash accepts `name` in `export`.
@@ -3321,5 +3416,58 @@ mod tests {
         assert!(outs["a#meta"].join("liba-abc123.rmeta").exists());
         let run = Command::new(outs["c"].join("c-abc123")).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
+    }
+
+    /// A binary of a crate graph the size of a gpui application names one
+    /// dependency output per crate. Every argument and environment string
+    /// the builder receives must stay under `MAX_ARG_STRLEN` once the
+    /// store has replaced each placeholder with its realised path, or
+    /// `execve` of Bash fails with `E2BIG`.
+    #[test]
+    fn large_link_unit_fits_execve_once_resolved() {
+        let mut units: Vec<NixUnit> = (0..1200)
+            .map(|i| {
+                let mut dep = unit_of_kind(
+                    &format!("dependency-crate-{i:04}-1.0.0-lib"),
+                    UnitKind::Compile,
+                );
+                dep.crate_name = format!("dependency_crate_{i:04}");
+                dep
+            })
+            .collect();
+        let mut app = unit_of_kind("app-0.1.0-app", UnitKind::Compile);
+        app.crate_types = vec!["bin".into()];
+        app.needs_linker = true;
+        app.all_dep_keys = units.iter().map(|u| u.key.clone()).collect();
+        app.dep_extern = units
+            .iter()
+            .map(|u| (u.crate_name.clone(), u.key.clone()))
+            .collect();
+        units.push(app);
+        let drv = drv_of(&units, units.len() - 1, &[]);
+
+        let inputs: HashMap<String, String> = units[..units.len() - 1]
+            .iter()
+            .map(|u| {
+                (
+                    drv_path_of(&u.key),
+                    format!("/nix/store/{}-{}", "e".repeat(32), u.key),
+                )
+            })
+            .collect();
+        let resolved = super::super::realise::resolve(&drv, &inputs).unwrap();
+        let args = resolved["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string());
+        let env = resolved["env"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap()));
+        for s in args.chain(env) {
+            assert!(s.len() < MAX_ARG_STRLEN, "{} bytes: {}…", s.len(), &s[..80]);
+        }
     }
 }

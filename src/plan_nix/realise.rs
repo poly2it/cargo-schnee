@@ -189,7 +189,7 @@ fn resolved_drv_path(
 /// their realised paths, and every placeholder for an input's output is
 /// rewritten to that path in the builder, the arguments, and the names and
 /// values of the environment.
-fn resolve(
+pub(super) fn resolve(
     json: &serde_json::Value,
     inputs: &HashMap<String, String>,
 ) -> Result<serde_json::Value> {

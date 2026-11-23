@@ -2100,3 +2100,84 @@ fn build_package_git_dependency_reads_its_repository() {
     let greeting = run_in(&fixture, &binary.to_string_lossy(), &[], &[]);
     assert_eq!(greeting.trim(), "hello from the repository root");
 }
+
+/// A binary linked against enough crates that its rustc command line, with
+/// every dependency output resolved, exceeds the 128 KiB Linux allows one
+/// `execve` string. The long package names keep the crate count down.
+#[test]
+#[ignore]
+fn generated_binary_with_long_command_line_links() {
+    const DEPS: usize = 300;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("long-link-{nanos}"));
+    let name =
+        |i: usize| format!("dependency-with-a-long-package-name-for-the-command-line-{i:04}");
+    let write = |rel: String, body: String| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    let package = |name: &str, deps: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{deps}"
+        )
+    };
+
+    let members: Vec<String> = (0..DEPS).map(|i| format!("\"deps/{}\"", name(i))).collect();
+    write(
+        "Cargo.toml".into(),
+        format!(
+            "[workspace]\nresolver = \"2\"\nmembers = [\"app\", {}]\n",
+            members.join(", ")
+        ),
+    );
+    let mut deps = String::new();
+    let mut sum = String::from("0");
+    for i in 0..DEPS {
+        write(
+            format!("deps/{}/Cargo.toml", name(i)),
+            package(&name(i), ""),
+        );
+        write(
+            format!("deps/{}/src/lib.rs", name(i)),
+            format!("pub fn value() -> u64 {{ {i} }}\n"),
+        );
+        deps.push_str(&format!(
+            "{} = {{ path = \"../deps/{}\" }}\n",
+            name(i),
+            name(i)
+        ));
+        sum.push_str(&format!(" + {}::value()", name(i).replace('-', "_")));
+    }
+    write("app/Cargo.toml".into(), package("app", &deps));
+    write(
+        "app/src/main.rs".into(),
+        format!("fn main() {{ println!(\"{{}}\", {sum}); }}\n"),
+    );
+    let status = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&root)
+        .status()
+        .expect("Failed to run git init");
+    assert!(status.success());
+    let status = Command::new(env!("CARGO"))
+        .args(["generate-lockfile", "--offline", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .status()
+        .expect("Failed to run cargo generate-lockfile");
+    assert!(status.success());
+
+    run_schnee_build(&root.join("Cargo.toml"));
+
+    let output = Command::new(root.join("target/debug/app"))
+        .output()
+        .expect("Failed to run app");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        ((0..DEPS).sum::<usize>()).to_string()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
