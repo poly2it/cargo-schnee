@@ -117,6 +117,26 @@
               assert pkgs.lib.hasInfix ''target="$src/crates/greeter"'' tests.drvAttrs.buildCommand;
               pkgs.runCommand "test-package-member-dir-check" { } "touch $out";
 
+            # A package that `cargoExtraArgs` adds to the call is planned as
+            # well, so the unitSetup scoping keeps the rules that name it.
+            unit-setup-extra-package =
+              let
+                src = ./examples/build-package;
+                built = self.lib.buildPackage {
+                  inherit pkgs src;
+                  cargoLock = src + "/Cargo.lock";
+                  package = "greeter";
+                  cargoExtraArgs = [ "--package=formatter" ];
+                  unitSetup = [{
+                    package = "formatter";
+                    script = pkgs.writeText "formatter-setup" "export FORMATTER_SETUP=1";
+                  }];
+                };
+                plannerScript = builtins.elemAt built.passthru.planner.drvAttrs.args 1;
+              in
+              assert pkgs.lib.hasInfix "formatter-setup" plannerScript;
+              pkgs.runCommand "unit-setup-extra-package-check" { } "touch $out";
+
             # Runs the cargo wrapper with `echo` in place of cargo-schnee, so
             # the check sees exactly the arguments each override forwards.
             cargo-wrapper =

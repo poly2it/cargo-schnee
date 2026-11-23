@@ -79,8 +79,9 @@
   # without rules; with rules present only matching units change.
   #
   # Rules are scoped to the call before they reach the planner: when
-  # `package` names a workspace member, a rule naming a different member
-  # is dropped, so its script's closure is not a build input here.  See
+  # `package` names a workspace member, a rule naming a member that neither
+  # it nor a `-p` in `cargoExtraArgs` reaches is dropped, so its script's
+  # closure is not a build input here.  See
   # the `unitSetup scoping` section below.  This makes it safe to declare
   # one rule list across every crate of a workspace.
   unitSetup ? [],
@@ -388,7 +389,8 @@ let
   # plan never contains the crate the rule names.
   #
   # Drop the rules this call cannot match.  A `package` argument pins the
-  # plan to one workspace member and the crates reachable from it, so a
+  # plan to one workspace member and the crates reachable from it, together
+  # with any member a `-p` or `--package` in `cargoExtraArgs` adds, so a
   # rule naming a member outside that set matches no unit and only costs
   # its closure.  A caller can therefore put the whole rule list in the
   # arguments it shares across every crate in a workspace and let each
@@ -451,10 +453,40 @@ let
             else builtins.foldl' walk acc' (localDepNames toml);
     in walk { seen = []; bounded = true; } root;
 
+  # The packages `cargoExtraArgs` adds to the call, and whether it selects
+  # members that cannot be listed here: `--workspace`, or a `-p` pattern.
+  extraPackages =
+    let
+      add = acc: name: acc // {
+        names = acc.names ++ [ name ];
+        bounded = acc.bounded && !(lib.any (c: lib.hasInfix c name) [ "*" "?" "[" ]);
+      };
+      go = acc: args:
+        if args == [] then acc
+        else
+          let arg = builtins.head args; rest = builtins.tail args; in
+          if (arg == "-p" || arg == "--package") && rest != [] then
+            go (add acc (builtins.head rest)) (builtins.tail rest)
+          else if lib.hasPrefix "--package=" arg then
+            go (add acc (lib.removePrefix "--package=" arg)) rest
+          else if lib.hasPrefix "-p" arg && arg != "-p" then
+            go (add acc (lib.removePrefix "-p" arg)) rest
+          else if builtins.elem arg [ "--workspace" "--all" ] then
+            go (acc // { bounded = false; }) rest
+          else go acc rest;
+    in go { names = []; bounded = true; } cargoExtraArgs;
+
   scopedUnitSetup =
     if package == null || memberManifests == {} then validatedUnitSetup
     else
-      let reach = reachableMembers package; in
+      let
+        reach = builtins.foldl' (acc: root:
+          let r = reachableMembers root; in {
+            seen = acc.seen ++ r.seen;
+            bounded = acc.bounded && r.bounded;
+          }) { seen = []; inherit (extraPackages) bounded; }
+          ([ package ] ++ extraPackages.names);
+      in
       if !reach.bounded then validatedUnitSetup
       else
         lib.filter (rule:
