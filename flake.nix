@@ -176,7 +176,6 @@
               libssh2
               zlib
               sqlite
-              nix # for nix CLI in the PoC
               cargo-schnee-dev
             ];
 
