@@ -186,7 +186,7 @@
             CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${crossCC}/bin/aarch64-unknown-linux-gnu-gcc";
 
             # Required for dynamic derivation builds
-            NIX_CONFIG = "experimental-features = nix-command flakes pipe-operators dynamic-derivations recursive-nix";
+            NIX_CONFIG = "extra-experimental-features = nix-command flakes pipe-operators ca-derivations dynamic-derivations recursive-nix";
 
             shellHook = ''
               export CARGO_SCHNEE_ROOT="$PWD"
