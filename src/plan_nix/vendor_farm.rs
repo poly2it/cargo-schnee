@@ -242,20 +242,27 @@ fn farm_drv_json(entries: &[(String, String)], tools: &BuildTools) -> Result<ser
          done\n",
         coreutils = tools.coreutils_store,
     );
+    let mut env = serde_json::Map::new();
+    env.insert("out".into(), self_placeholder("out").into());
+    env.insert("preferLocalBuild".into(), "1".into());
+    let args = super::execve::bash_args(
+        script,
+        vec![
+            ("crateNames", names.join("\n")),
+            ("crateOuts", targets.join(" ")),
+        ],
+        &input_drvs,
+        &mut env,
+    )?;
     Ok(serde_json::json!({
         "name": "vendor",
         "system": tools.system,
         "builder": tools.bash_path,
-        "args": ["-c", script],
+        "args": args,
         "outputs": {"out": {"hashAlgo": "sha256", "method": "nar"}},
         "inputDrvs": input_drvs,
         "inputSrcs": [tools.bash_store, tools.coreutils_store],
-        "env": {
-            "crateNames": names.join("\n"),
-            "crateOuts": targets.join(" "),
-            "out": self_placeholder("out"),
-            "preferLocalBuild": "1",
-        },
+        "env": env,
     }))
 }
 
@@ -403,5 +410,40 @@ source = "git+https://example.com/dep.git?rev=abc#abc"
         bumped.checksum = "0".repeat(64);
         let c = plan_vendor_farm(&[bumped], &tools).unwrap();
         assert_ne!(a.farm_drv, c.farm_drv);
+    }
+
+    /// A lock file of several thousand crates names one unpacked crate per
+    /// entry in the farm's builder. Bash must still start once the store
+    /// has rewritten each placeholder, and link every crate.
+    #[test]
+    fn farm_of_a_large_lock_file_builds() {
+        let tools =
+            BuildTools::from_path("x86_64-linux").expect("bash, coreutils, tar and gzip on PATH");
+        let entries: Vec<(String, String)> = (0..3000)
+            .map(|i| {
+                let dir = format!("some-dependency-{i:04}-1.0.0");
+                let drv = format!("/nix/store/{}-{dir}.drv", "d".repeat(32));
+                (dir, drv)
+            })
+            .collect();
+        let json = farm_drv_json(&entries, &tools).unwrap();
+        super::super::execve::testing::assert_fits_execve(&json);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        let run = super::super::execve::testing::run_resolved(&json, &out);
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), entries.len());
+        assert_eq!(
+            std::fs::read_link(out.join("some-dependency-2999-1.0.0")).unwrap(),
+            std::path::Path::new(&format!(
+                "/nix/store/{}-some-dependency-2999-1.0.0",
+                "e".repeat(32)
+            ))
+        );
     }
 }

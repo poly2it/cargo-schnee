@@ -10,6 +10,7 @@ mod aterm;
 mod daemon;
 mod derivation;
 mod derivation_format;
+mod execve;
 pub(crate) mod graph_drv;
 pub mod pipeline;
 mod profile;
@@ -3077,38 +3078,23 @@ fn aggregator_drv_json(
     }
 
     let mut env = serde_json::Map::new();
-    env.insert(
-        "out".into(),
-        serde_json::Value::String(self_placeholder("out")),
-    );
-    env.insert(
-        "rootOuts".into(),
-        serde_json::Value::String(placeholders.join(" ")),
-    );
-    env.insert(
-        "allowedReferences".into(),
-        serde_json::Value::String(placeholders.join(" ")),
-    );
-    env.insert(
-        "rootNames".into(),
-        serde_json::Value::String(target_names.join("\n")),
-    );
+    env.insert("out".into(), self_placeholder("out").into());
+    env.insert("allowedReferences".into(), placeholders.join(" ").into());
+    env.insert("preferLocalBuild".into(), "1".into());
+    let mut vars = vec![
+        ("rootOuts", placeholders.join(" ")),
+        ("rootNames", target_names.join("\n")),
+    ];
     if !diagnostic_drvs.is_empty() {
-        env.insert(
-            "diagnosticOuts".into(),
-            serde_json::Value::String(diagnostic_placeholders.join(" ")),
-        );
+        vars.push(("diagnosticOuts", diagnostic_placeholders.join(" ")));
     }
-    env.insert(
-        "preferLocalBuild".into(),
-        serde_json::Value::String("1".into()),
-    );
+    let args = execve::bash_args(script, vars, &input_drvs, &mut env)?;
 
     Ok(serde_json::json!({
         "name": format!("{}-{}-aggregator", pname, intent),
         "system": system,
         "builder": bash_path,
-        "args": ["-c", script],
+        "args": args,
         "outputs": {"out": {"hashAlgo": "sha256", "method": "nar"}},
         "inputDrvs": input_drvs,
         "inputSrcs": [coreutils_store, bash_store],
@@ -3201,6 +3187,54 @@ mod tests {
             downstream_placeholder(&lib, "out").unwrap()
         );
         assert!(json["args"][1].as_str().unwrap().contains("diagnostics-$i"));
+    }
+
+    /// A build of a thousand-crate graph hands the aggregator the
+    /// diagnostics of every unit. Bash must still start once the store has
+    /// rewritten each placeholder, and the aggregator links every root.
+    #[test]
+    fn aggregator_of_a_large_build_runs() {
+        let tools =
+            vendor_farm::BuildTools::from_path("x86_64-linux").expect("bash and coreutils on PATH");
+        let drv = |name: String| format!("/nix/store/{}-{name}.drv", "d".repeat(32));
+        let roots: Vec<(String, String, UnitKind)> = (0..1500)
+            .map(|i| {
+                (
+                    drv(format!("tool-{i:04}-0.1.0-tool-{i:04}")),
+                    format!("tool-{i:04}"),
+                    UnitKind::Compile,
+                )
+            })
+            .collect();
+        let diagnostics: Vec<String> = (0..3000)
+            .map(|i| drv(format!("dependency-{i:04}-1.0.0-dependency")))
+            .collect();
+        let json = aggregator_drv_json(
+            "app",
+            "build",
+            &roots,
+            &diagnostics,
+            "x86_64-linux",
+            &tools.bash_path,
+            &tools.bash_store,
+            &tools.coreutils_store,
+        )
+        .unwrap();
+        execve::testing::assert_fits_execve(&json);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        let run = execve::testing::run_resolved(&json, &out);
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("root-1499.target_name")).unwrap(),
+            "tool-1499"
+        );
+        assert!(std::fs::read_link(out.join("root-1499")).is_ok());
     }
 
     #[test]
