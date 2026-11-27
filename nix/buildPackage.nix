@@ -541,8 +541,11 @@ let
   # Native tools available to the planner sandbox.  cc-wrapper picks
   # up `${stdenv.cc}/bin` and that's what cargo's build scripts find as
   # `cc`; rustToolchain provides rustc/cargo/rustdoc/clippy-driver.
+  # `pkgs.rustc` has no `cargo`, which Cargo names to every unit as
+  # `CARGO`, so the default toolchain takes `pkgs.cargo` beside it.
   binPath = lib.makeBinPath ([
     effectiveRustToolchain
+  ] ++ lib.optional (rustToolchain == null) pkgs.cargo ++ [
     pkgs.stdenv.cc
     pkgs.coreutils
     pkgs.bashNonInteractive
