@@ -230,6 +230,67 @@ impl CargoContext {
     }
 }
 
+/// Variables Cargo gives rustc for a test target but not the test binary
+/// when it runs.
+const COMPILE_ONLY_VARS: &[&str] = &[
+    "CARGO_CRATE_NAME",
+    "CARGO_BIN_NAME",
+    "CARGO_TARGET_TMPDIR",
+    "CARGO_PRIMARY_PACKAGE",
+];
+
+/// Shell fragment that records what a test binary needs from Cargo when it
+/// runs. `$out/schnee-test-env` holds the variables `cargo test` sets, as
+/// NUL-separated `NAME=value` entries read from this unit's own environment,
+/// so they carry the values rustc saw. `$out/schnee-test-package-dir` holds
+/// the package's directory relative to the project root, in which the
+/// runner runs the binary.
+fn test_runtime_env_fragment(
+    unit: &NixUnit,
+    src_store: &str,
+    config_env_names: &[String],
+    coreutils_bin_dir: &str,
+) -> String {
+    let mut names: Vec<String> = config_env_names.to_vec();
+    names.extend(
+        unit.cargo_envs
+            .iter()
+            .map(|(k, _)| k.clone())
+            .filter(|k| !COMPILE_ONLY_VARS.contains(&k.as_str())),
+    );
+    names.extend(
+        [
+            "CARGO",
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "OUT_DIR",
+        ]
+        .map(String::from),
+    );
+    names.extend(
+        unit.bin_exes
+            .iter()
+            .map(|(name, _)| format!("CARGO_BIN_EXE_{name}")),
+    );
+    let package_dir = unit.sliced_crate_rel.clone().unwrap_or_else(|| {
+        unit.manifest_dir
+            .strip_prefix(src_store)
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .to_string()
+    });
+    format!(
+        r#"for _n in {names} $_rt_names; do if _v=$({printenv} "$_n"); then printf '%s=%s\0' "$_n" "$_v"; fi; done > $out/schnee-test-env && printf '%s' {dir} > $out/schnee-test-package-dir && "#,
+        names = names
+            .iter()
+            .map(|n| shell_quote(n))
+            .collect::<Vec<_>>()
+            .join(" "),
+        printenv = shell_quote(&format!("{coreutils_bin_dir}/printenv")),
+        dir = shell_quote(&package_dir),
+    )
+}
+
 /// The linker rustc gets for a unit that links for the cross target.
 pub(super) fn target_linker(target: &TargetConfig, cc_bin_dir: &str) -> String {
     if target.is_msvc() {
@@ -324,6 +385,11 @@ pub(super) fn construct_derivation(
     };
 
     let pkg_config = reads_pkg_config(unit, units, key_to_idx, pkg_config_packages);
+    let config_env_names: Vec<String> = cargo_context
+        .config_env
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
     // Bash cannot export a name such as `CARGO_BIN_EXE_my-tool`, but it
     // passes one it inherits on to the compiler or build script, so such
     // variables are set on the derivation itself.
@@ -393,6 +459,7 @@ pub(super) fn construct_derivation(
             &rustc_remaps,
             path_prefix_remaps,
             src_store,
+            &config_env_names,
             setup_scripts,
             &check,
         )?,
@@ -836,6 +903,8 @@ pub(super) fn build_compile_script(
     // Project-src store path; remaps with `src_relative = ""` rewrite this
     // root, longer entries rewrite subdirectories.
     src_store: &str,
+    // Names of the `[env]` table, which a test binary sees when it runs.
+    config_env_names: &[String],
     // Matched setup script store paths.  See `construct_derivation` doc.
     setup_scripts: &[String],
     // Runs `schnee-refs` once rustc succeeds, empty for an unchecked unit.
@@ -982,6 +1051,9 @@ pub(super) fn build_compile_script(
 
     // Initialize EXTRA_ARGS for build script directives
     script.push_str(r#"EXTRA_ARGS="" && "#);
+    if unit.kind == UnitKind::TestCompile {
+        script.push_str(r#"_rt_names="" && "#);
+    }
 
     // Parse build script output if we depend on one
     if let Some(ref bs_key) = unit.build_script_dep
@@ -993,9 +1065,14 @@ pub(super) fn build_compile_script(
         } else {
             ""
         };
+        let record = if unit.kind == UnitKind::TestCompile {
+            r#" _rt_names="$_rt_names ${kv%%=*}";"#
+        } else {
+            ""
+        };
         // Read cargo: directives from own build script output
         script.push_str(&format!(
-            r#"export OUT_DIR={ph}/out_dir && if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-cfg=*) EXTRA_ARGS="$EXTRA_ARGS --cfg ${{line#cargo:rustc-cfg=}}" ;; cargo:rustc-env=*) kv="${{line#cargo:rustc-env=}}"; v="${{kv#*=}}"; export "${{kv%%=*}}=$v"; {env_remap};; {link_lib}cargo:rustc-link-search=*) EXTRA_ARGS="$EXTRA_ARGS -L ${{line#cargo:rustc-link-search=}}" ;; esac; done < {ph}/output; fi && "#,
+            r#"export OUT_DIR={ph}/out_dir && if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-cfg=*) EXTRA_ARGS="$EXTRA_ARGS --cfg ${{line#cargo:rustc-cfg=}}" ;; cargo:rustc-env=*) kv="${{line#cargo:rustc-env=}}"; v="${{kv#*=}}"; export "${{kv%%=*}}=$v";{record} {env_remap};; {link_lib}cargo:rustc-link-search=*) EXTRA_ARGS="$EXTRA_ARGS -L ${{line#cargo:rustc-link-search=}}" ;; esac; done < {ph}/output; fi && "#,
             ph = bs_placeholder,
             env_remap = super::references::rustc_env_remap(&super::store_paths::store_dir()),
         ));
@@ -1047,6 +1124,14 @@ pub(super) fn build_compile_script(
     // The mkdir stays ahead of the setup hook so `$out` (and thereby
     // SCHNEE_AUX_DIR's parent) exists before the first script sources.
     script.push_str(&format!("{} -p $out && ", shell_quote(&mkdir_path)));
+    if unit.kind == UnitKind::TestCompile {
+        script.push_str(&test_runtime_env_fragment(
+            unit,
+            src_store,
+            config_env_names,
+            coreutils_bin_dir,
+        ));
+    }
     script.push_str(&setup_source_fragment(setup_scripts));
     if unit.pipeline != PipelineRole::Off {
         script.push_str("export RUSTC_BOOTSTRAP=1 && ");
@@ -2271,6 +2356,7 @@ mod tests {
             &[],
             &[],
             SRC_STORE,
+            &[],
             setup_scripts,
             "",
         )
@@ -2717,6 +2803,7 @@ mod tests {
             &[],
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-my-lib",
             &[],
+            &[],
             "",
         )
         .unwrap()
@@ -2828,6 +2915,7 @@ mod tests {
             &[],
             &[],
             SRC_STORE,
+            &[],
             &[],
             "",
         )
@@ -3035,7 +3123,12 @@ mod tests {
             "placeholder:perf-only"
         );
         assert!(drv["inputDrvs"].get(drv_path_of("tool")).is_some(), "{drv}");
-        assert!(!drv["args"][1].as_str().unwrap().contains("CARGO_BIN_EXE"));
+        assert!(
+            !drv["args"][1]
+                .as_str()
+                .unwrap()
+                .contains("export CARGO_BIN_EXE")
+        );
     }
 
     /// A passthrough variable whose name Bash cannot export reaches the
@@ -3421,6 +3514,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
+            &[],
             "",
         )
         .unwrap();
@@ -3496,6 +3590,7 @@ mod tests {
             &[],
             &[],
             SRC_STORE,
+            &[],
             &[],
             "",
         )
@@ -3582,6 +3677,7 @@ mod tests {
             &[],
             &[],
             SRC_STORE,
+            &[],
             &[],
             "",
         )

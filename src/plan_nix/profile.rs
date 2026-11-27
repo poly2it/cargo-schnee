@@ -534,6 +534,7 @@ shared = { path = "../shared" }
                 &[],
                 "/src",
                 &[],
+                &[],
                 "",
             )
             .unwrap();

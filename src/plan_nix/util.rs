@@ -230,6 +230,18 @@ pub(crate) fn test_manifest_dir() -> String {
     format!("/proc/self/fd/{TEST_MANIFEST_DIR_FD}")
 }
 
+/// The descriptor on which the test runner opens the writable directory
+/// that [`test_target_tmpdir`] names.
+pub(crate) const TEST_TARGET_TMPDIR_FD: i32 = 1001;
+
+/// The `CARGO_TARGET_TMPDIR` an integration test or bench is compiled
+/// with. Cargo bakes in a directory under `target/tmp`, and the test runner
+/// opens a writable one on [`TEST_TARGET_TMPDIR_FD`], in the way of
+/// [`test_manifest_dir`].
+pub(crate) fn test_target_tmpdir() -> String {
+    format!("/proc/self/fd/{TEST_TARGET_TMPDIR_FD}")
+}
+
 pub(crate) fn sanitize_drv_name(name: &str) -> String {
     let s: String = name
         .chars()

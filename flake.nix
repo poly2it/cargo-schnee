@@ -102,20 +102,18 @@
 
             formatting = treefmtEval.config.build.check self;
 
-            # A test binary reads its fixtures relative to its crate, so the
-            # runner must open the member's directory, not one named after
-            # the package.
-            test-package-member-dir =
+            # A test runs in its package's directory with the variables
+            # `cargo test` gives it, and with a writable
+            # `CARGO_TARGET_TMPDIR`.
+            test-package-runtime-env =
               let
-                src = ./examples/build-package;
-                tests = self.lib.testPackage {
-                  inherit pkgs src;
-                  cargoLock = src + "/Cargo.lock";
-                  package = "greeter";
-                };
+                src = ./tests/fixtures/test-runtime-env;
               in
-              assert pkgs.lib.hasInfix ''target="$src/crates/greeter"'' tests.drvAttrs.buildCommand;
-              pkgs.runCommand "test-package-member-dir-check" { } "touch $out";
+              self.lib.testPackage {
+                inherit pkgs src;
+                cargoLock = src + "/Cargo.lock";
+                package = "member";
+              };
 
             # A package that `cargoExtraArgs` adds to the call is planned as
             # well, so the unitSetup scoping keeps the rules that name it.

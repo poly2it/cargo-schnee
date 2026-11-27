@@ -58,7 +58,6 @@ let
   runnerArgsStr = lib.escapeShellArgs testRunnerArgs;
 
   src = args.src;
-  packageDir = built.passthru.packageDir or null;
 
 in
   pkgs.runCommand "${built.name}-result" {
@@ -76,23 +75,32 @@ in
       export SCHNEE_AUX_DIR=$out/schnee-aux
       . ${testRunnerSetup}
     ''}
-    # cargo-schnee compiles test binaries with `CARGO_MANIFEST_DIR`
-    # set to `/proc/self/fd/1000`, which resolves to whatever the
-    # running process holds open on descriptor 1000.  Open the crate
-    # source there, so tests using
-    # `env!("CARGO_MANIFEST_DIR").join("testdata/...")` find their
-    # fixtures.  That is the directory of the tested package when
-    # `buildPackage` knows it, and `$src` otherwise.
-    target="$src"
-    ${lib.optionalString (packageDir != null && packageDir != "")
-      ''target="$src/${packageDir}"''}
-    exec 1000<"$target"
+    # Cargo runs a test in its package's directory with the variables
+    # `cargo test` sets, which the test's own unit recorded under
+    # `share/schnee-test`. The source is copied so the directory is
+    # writable, as a checkout is. A test binary bakes in
+    # `/proc/self/fd/1000` as `CARGO_MANIFEST_DIR` and `/proc/self/fd/1001`
+    # as `CARGO_TARGET_TMPDIR`, so the package directory and a writable
+    # scratch directory are opened on those descriptors.
+    work="$TMPDIR/schnee-src"
+    cp -r --no-preserve=mode "$src/." "$work"
+    mkdir -p "$TMPDIR/schnee-target-tmp"
     found=0
     for bin in "$built"/bin/*; do
       [ -x "$bin" ] || continue
       found=1
-      echo "Running $(basename "$bin")..."
-      "$bin" ${runnerArgsStr}
+      name="$(basename "$bin")"
+      meta="$built/share/schnee-test/$name"
+      dir="$work"
+      vars=()
+      if [ -f "$meta.dir" ]; then dir="$work/$(cat "$meta.dir")"; fi
+      if [ -f "$meta.env" ]; then mapfile -d "" vars < "$meta.env"; fi
+      echo "Running $name..."
+      (
+        cd "$dir"
+        exec 1000<"$dir" 1001<"$TMPDIR/schnee-target-tmp"
+        exec env "''${vars[@]}" "$bin" ${runnerArgsStr}
+      )
     done
 
     if [ "$found" = 0 ]; then

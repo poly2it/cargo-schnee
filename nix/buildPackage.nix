@@ -216,15 +216,6 @@ let
   memberManifests = builtins.listToAttrs
     (map (m: lib.nameValuePair m.name m.toml) members);
 
-  # The directory of the package this call builds, relative to `src`: a
-  # member's directory, "" for a package at the root, null when unknown.
-  packageDir =
-    let member = lib.findFirst (m: m.name == package) null members;
-    in if package == null then null
-      else if member != null then member.dir
-      else if (rootCargoToml.package.name or null) == package then ""
-      else null;
-
   memberCargoToml =
     if package != null then memberManifests.${package} or null else null;
 
@@ -712,6 +703,13 @@ let
         install -m"$mode" "$f" "$out/bin/''${TARGET_NAME}.''${ext}"
       done
     '' else ''
+      # A test binary's environment and package directory, which
+      # `lib.testPackage` runs it with.
+      if [ -f "$ROOT/schnee-test-env" ]; then
+        mkdir -p "$out/share/schnee-test"
+        cp "$ROOT/schnee-test-env" "$out/share/schnee-test/''${TARGET_NAME}.env"
+        cp "$ROOT/schnee-test-package-dir" "$out/share/schnee-test/''${TARGET_NAME}.dir"
+      fi
       for f in "$ROOT"/*; do
         [ -f "$f" ] || continue
         name="$(basename "$f")"
@@ -755,7 +753,7 @@ let
     nativeBuildInputs = nativeBuildInputs
       ++ lib.optionals (!isWindows) [ pkgs.autoPatchelfHook ];
     inherit buildInputs;
-    passthru = { inherit planner aggregatorWrapper aggregatorOutput packageDir; };
+    passthru = { inherit planner aggregatorWrapper aggregatorOutput; };
   } // lib.optionalAttrs (isWindows && intent != "doc") {
     # A Linux binary's references were checked in its own unit against the
     # libraries its build scripts found, which no list written here can

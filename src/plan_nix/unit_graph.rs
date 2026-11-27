@@ -780,6 +780,12 @@ pub(super) fn compute_cargo_envs(unit: &Unit) -> Vec<(String, String)> {
             pkg.version().pre.to_string(),
         ),
     ];
+    if unit.target.is_test() || unit.target.is_bench() {
+        envs.push((
+            "CARGO_TARGET_TMPDIR".into(),
+            super::util::test_target_tmpdir(),
+        ));
+    }
     // Cargo names the crate and binary to rustc only, so a build-script run
     // sees neither.
     if !unit.mode.is_run_custom_build() {

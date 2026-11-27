@@ -963,6 +963,14 @@ Other supported attributes include `rustToolchain`, `target`, `buildInputs`,
 rejected with an error. Tests run through `lib.testPackage` instead of
 `doCheck`.
 
+`lib.testPackage` runs each test binary as `cargo test` does: in its
+package's directory, inside a writable copy of `src`, with the variables
+Cargo sets for a test process. Those are `CARGO_MANIFEST_DIR`,
+`CARGO_MANIFEST_PATH`, `CARGO_PKG_*`, `OUT_DIR`, `CARGO_BIN_EXE_*`, `CARGO`,
+the build script's `cargo::rustc-env` values and the `[env]` table of
+`.cargo/config.toml`. `CARGO_TARGET_TMPDIR` names a writable directory
+shared by the run's test binaries.
+
 #### `buildInputs`
 
 `buildInputs` reaches the per-crate derivations in two ways. A build script
