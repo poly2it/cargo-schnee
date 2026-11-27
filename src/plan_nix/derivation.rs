@@ -927,6 +927,7 @@ pub(super) fn build_compile_script(
     parts.push(format!("metadata={}", &unit.extra_filename[1..]));
 
     parts.extend(unit.profile.rustc_args.iter().cloned());
+    parts.extend(unit.profile.rustflags.iter().map(|f| shell_quote(f)));
     if unit.pipeline == PipelineRole::Metadata {
         parts.push("-Z".into());
         parts.push("no-codegen".into());
@@ -1151,6 +1152,7 @@ fn build_doc_script(
         parts.push("unstable-options".into());
     }
     parts.extend(remap);
+    parts.extend(unit.profile.rustdocflags.iter().map(|f| shell_quote(f)));
 
     parts.extend(dep_args(unit, units, key_to_idx, dep_drv_map)?);
 
@@ -1362,10 +1364,13 @@ fn build_run_script(
     };
     script.push_str("export OUT_DIR=$out/out_dir && ");
     script.push_str(&format!("export RUSTC={} && ", shell_quote(rustc_path)));
-    // cargo-schnee passes rustc neither `RUSTFLAGS` nor a wrapper, so the
-    // flags are empty and `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` stay
-    // unset, as Cargo leaves them when none is configured.
-    script.push_str("export CARGO_ENCODED_RUSTFLAGS= && ");
+    // cargo-schnee runs rustc without a wrapper, so `RUSTC_WRAPPER` and
+    // `RUSTC_WORKSPACE_WRAPPER` stay unset, as Cargo leaves them when none
+    // is configured.
+    script.push_str(&format!(
+        "export CARGO_ENCODED_RUSTFLAGS={} && ",
+        shell_quote(&unit.profile.rustflags.join("\x1f"))
+    ));
     script.push_str(&format!(
         "export RUSTDOC={} && ",
         shell_quote(&tools.rustdoc)
@@ -2578,7 +2583,7 @@ mod tests {
     fn run_script_exports_cargo_tool_variables() {
         let script = run_script_with_tools(false, &test_tools());
         for export in [
-            "export CARGO_ENCODED_RUSTFLAGS= && ",
+            "export CARGO_ENCODED_RUSTFLAGS='' && ",
             "export RUSTDOC=/nix/store/rustdoc-bin/bin/rustdoc && ",
             "export CARGO=/nix/store/cargo-bin/bin/cargo && ",
             "export RUSTC_LINKER=/nix/store/cross-cc/bin/aarch64-unknown-linux-gnu-gcc && ",

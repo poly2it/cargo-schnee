@@ -13,6 +13,15 @@ pub struct UnitProfile {
     /// The profile-derived rustc flags, in the order Cargo's
     /// `build_base_args` emits them.
     pub(crate) rustc_args: Vec<String>,
+    /// The rustflags Cargo resolved for the unit from `RUSTFLAGS`,
+    /// `CARGO_ENCODED_RUSTFLAGS` and `.cargo/config.toml`. rustc gets them
+    /// after the profile flags, and a build-script run sees them in
+    /// `CARGO_ENCODED_RUSTFLAGS`.
+    #[serde(default)]
+    pub(crate) rustflags: Vec<String>,
+    /// The rustdocflags Cargo resolved for the unit, which rustdoc gets.
+    #[serde(default)]
+    pub(crate) rustdocflags: Vec<String>,
     /// `OPT_LEVEL` for a build-script run.
     pub(crate) opt_level: String,
     /// `DEBUG` for a build-script run.
@@ -27,11 +36,13 @@ impl UnitProfile {
     /// Every field in one string, for unit keys and `-C metadata`.
     pub(crate) fn identity(&self) -> String {
         format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}",
             self.rustc_args.join(" "),
             self.opt_level,
             self.debug,
-            self.root
+            self.root,
+            self.rustflags.join("\x1f"),
+            self.rustdocflags.join("\x1f"),
         )
     }
 
@@ -116,6 +127,8 @@ impl UnitProfile {
 
         Self {
             rustc_args: args,
+            rustflags: unit.rustflags.to_vec(),
+            rustdocflags: unit.rustdocflags.to_vec(),
             opt_level: p.opt_level.to_string(),
             debug,
             root: match p.root {
@@ -413,7 +426,8 @@ shared = { path = "../shared" }
             .env("CARGO_HOME", home.path());
         // `CARGO_PROFILE_*` stays, because the in-process planner reads it too
         // and nixpkgs' hooks set `CARGO_PROFILE_RELEASE_STRIP=false`.
-        // cargo-schnee ignores `RUSTFLAGS`, so Cargo must not see them.
+        // The comparison covers the profile flags, which are kept apart
+        // from the rustflags, so neither side may see `RUSTFLAGS`.
         for (k, _) in std::env::vars() {
             if k.contains("RUSTFLAGS") {
                 cmd.env_remove(k);

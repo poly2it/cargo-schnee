@@ -876,6 +876,24 @@ fn fixture_build_script_cargo_env() {
     );
 }
 
+/// Rustflags from `.cargo/config.toml` reach rustc and the build script's
+/// `CARGO_ENCODED_RUSTFLAGS`, matching the cfg the build script sees.
+#[test]
+#[ignore]
+fn fixture_config_rustflags() {
+    let fixture_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config-rustflags");
+    clean_target(&fixture_dir);
+    run_schnee_build(&fixture_dir.join("Cargo.toml"));
+    let output = Command::new(fixture_dir.join("target/debug/config-rustflags"))
+        .output()
+        .expect("Failed to run built binary");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "config-rustflags ok"
+    );
+}
+
 /// Build script that copies directory trees from CARGO_MANIFEST_DIR (Nix store)
 /// preserving source permissions. Directories in the Nix store have 555 perms,
 /// so the copy creates read-only destination dirs. Writing into them must still
