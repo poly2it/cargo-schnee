@@ -1,0 +1,10 @@
+[package]
+name = "embedder"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rust-embed = "=8.7.2"
+
+[package.metadata.schnee]
+extra-includes = ["../../assets/**"]

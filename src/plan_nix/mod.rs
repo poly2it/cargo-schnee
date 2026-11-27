@@ -1334,8 +1334,8 @@ fn assign_per_crate_src_stores(
     let root_manifest = manifest_text(tree, "");
     let other_packages = local_package_dirs(units, src_str, tree, &root_manifest);
     // Files of the workspace-level extra includes that no package directory
-    // holds, such as a shared spec outside the project. Every build-script
-    // run sees them, as it did when it saw the whole tree.
+    // holds, such as a shared spec outside the project. Every local unit
+    // sees them, as it would in the whole tree.
     let workspace_patterns = util::workspace_extra_includes(&root_manifest);
     let shared_inputs: HashSet<PathBuf> = extra_include_files(tree, "", &workspace_patterns)?
         .into_iter()
@@ -1346,10 +1346,7 @@ fn assign_per_crate_src_stores(
         store_paths::store_path_of(&p.to_string_lossy(), &store_dir).map(String::from)
     });
     for i in 0..units.len() {
-        let (is_local, is_bsr) = (
-            units[i].is_local,
-            matches!(units[i].kind, UnitKind::BuildScriptRun),
-        );
+        let is_local = units[i].is_local;
         let root = if is_local { src_str } else { vendor_str };
         if root.is_empty() {
             continue;
@@ -1400,7 +1397,10 @@ fn assign_per_crate_src_stores(
             continue;
         }
 
-        let extras = if is_bsr {
+        // Every unit of the package sees its extra includes, because the
+        // package's code may read them through `include_str!` or a proc
+        // macro as well as its build script.
+        let extras = {
             let manifest = manifest_text(tree, &crate_rel);
             let mut files =
                 extra_include_files(tree, &crate_rel, &util::package_extra_includes(&manifest))?;
@@ -1408,8 +1408,6 @@ fn assign_per_crate_src_stores(
                 files.extend(shared_inputs.iter().cloned());
             }
             files
-        } else {
-            HashSet::new()
         };
         // A tree shaped like the workspace: the package's own files at their
         // place in the project, plus the extra includes, so the package's
@@ -1757,7 +1755,7 @@ mod slice_tests {
     }
 
     #[test]
-    fn extra_includes_reach_only_the_build_script_run() {
+    fn extra_includes_reach_every_unit_of_their_package() {
         let tmp = tempfile::tempdir().unwrap();
         let (src, vendor, _) = workspace(tmp.path());
         let before = slice(&mut units(&src, &vendor), &src, &vendor);
@@ -1769,7 +1767,7 @@ mod slice_tests {
             after[5], before[5],
             "crate-b's build-script run sees the spec"
         );
-        assert_eq!(after[1], before[1], "crate-b's compile slice does not");
+        assert_ne!(after[1], before[1], "and so does crate-b's compile unit");
         assert_ne!(
             after[6], before[6],
             "the root package owns spec, because no member directory holds it"
@@ -1778,7 +1776,7 @@ mod slice_tests {
     }
 
     #[test]
-    fn workspace_level_includes_outside_packages_reach_every_build_script_run() {
+    fn workspace_level_includes_outside_packages_reach_every_local_unit() {
         let tmp = tempfile::tempdir().unwrap();
         let (src, vendor, _) = workspace(tmp.path());
         let s = Path::new(&src);
@@ -1808,7 +1806,7 @@ mod slice_tests {
             after[2], before[2],
             "the shared input reaches crate-a's run"
         );
-        assert_eq!(after[0], before[0], "but not crate-a's compile unit");
+        assert_ne!(after[0], before[0], "and crate-a's compile unit");
 
         write(&s.join("crate-b/gen/out.rs"), "// changed\n");
         let (last, _) = run();

@@ -803,24 +803,29 @@ Files matching these patterns are added to the source tree even if they appear
 in `.gitignore`. Files outside the project directory are supported and are
 stored with a `.parent` prefix in the Nix store tree.
 
-### Inputs of a build script
+### Files outside a package
 
 Each unit of a local package sees only its package's own directory, so an edit
 in one package leaves every other package's derivations alone. The directory
 sits at its place in the workspace, so a member at `crates/foo` sees a
 `CARGO_MANIFEST_DIR` ending in `crates/foo`, as under Cargo. A package at the
-workspace root sees the root without the member directories. A build script that
-reads files outside its package directory, for example a shared `../spec/`
-tree, must name them in its package's `Cargo.toml`, relative to the package:
+workspace root sees the root without the member directories. A package whose
+build script or code reads files outside its package directory, for example a
+shared `../spec/` tree read by a build script, an `include_str!` or a proc
+macro such as `rust-embed`, must name them in its `Cargo.toml`, relative to
+the package:
 
 ```toml
 [package.metadata.schnee]
 extra-includes = ["../spec/**"]
 ```
 
-Only that package's build-script run sees those files, at their usual place
-relative to its directory. When a build script names a missing path in
-`cargo:rerun-if-changed`, cargo-schnee prints the path and points at this key.
+Every unit of that package sees those files, at their usual place relative to
+its directory, so an edit to one of them rebuilds that package alone. The
+patterns of `[workspace.metadata.schnee] extra-includes` that no package
+directory holds reach every local unit. When a build script names a missing
+path in `cargo:rerun-if-changed`, cargo-schnee prints the path and points at
+this key.
 
 ### Runtime references
 

@@ -949,6 +949,26 @@ fn fixture_member_keeps_its_workspace_path() {
     );
 }
 
+/// A package's code reads files outside its directory that its own
+/// `extra-includes` or the workspace's name, as `include_str!` does.
+#[test]
+#[ignore]
+fn fixture_compile_units_see_extra_includes() {
+    let fixture_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compile-includes");
+    clean_target(&fixture_dir);
+    run_schnee_build(&fixture_dir.join("Cargo.toml"));
+    for (bin, text) in [
+        ("reader", "from the shared directory"),
+        ("common-reader", "from the workspace-level include"),
+    ] {
+        let output = Command::new(fixture_dir.join("target/debug").join(bin))
+            .output()
+            .expect("Failed to run built binary");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), text);
+    }
+}
+
 /// Build script that copies directory trees from CARGO_MANIFEST_DIR (Nix store)
 /// preserving source permissions. Directories in the Nix store have 555 perms,
 /// so the copy creates read-only destination dirs. Writing into them must still

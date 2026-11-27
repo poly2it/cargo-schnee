@@ -142,6 +142,22 @@
                 touch $out
               '';
 
+            # A proc macro reads a folder outside its package that the
+            # package's `extra-includes` names.
+            rust-embed-folder =
+              let
+                src = ./tests/fixtures/rust-embed-folder;
+                built = self.lib.buildPackage {
+                  inherit pkgs src;
+                  cargoLock = src + "/Cargo.lock";
+                  package = "embedder";
+                };
+              in
+              pkgs.runCommand "rust-embed-folder-check" { } ''
+                [ "$(${built}/bin/embedder)" = "embedded from the workspace assets" ]
+                touch $out
+              '';
+
             # A build script runs a tool listed only in `nativeBuildInputs`.
             native-build-input-tool =
               let src = ./tests/fixtures/native-tool;
