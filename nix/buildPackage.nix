@@ -44,13 +44,16 @@
   cargoLock ? null,
   cargoHash ? null,
   cargoDeps ? null,
-  # Optional per-git-dependency NAR hashes (keyed `"<name>-<version>"`).
-  # Git deps are vendored automatically via `builtins.fetchGit` (see the
-  # `allowBuiltinFetchGit` note below), so this is normally unnecessary —
-  # supply it only to pin a dep to a fixed-output (binary-cache-substitutable)
-  # fetch instead.  Forwarded verbatim to `importCargoLock`; only used with
-  # `cargoLock`.
+  # NAR hashes for git dependencies, keyed `"<name>-<version>"`.  Without
+  # one, a git dependency is fetched by its commit with `builtins.fetchGit`
+  # during evaluation, one repository at a time.  A hash turns the fetch into
+  # a fixed-output derivation, which the daemon runs in parallel and a binary
+  # cache can serve.  Only used with `cargoLock`.
   outputHashes ? {},
+  # Fetch modes keyed by git URL, each `"shallow"` or `"all-refs"`, for a
+  # repository whose host the default rule in `vendorCargoLock.nix`
+  # classifies wrongly.  Only used with `cargoLock`.
+  gitFetchModes ? {},
   pname ? null,
   version ? null,
   package ? null,
@@ -165,7 +168,7 @@ let
     if cargoDeps != null then cargoDeps
     else if cargoLock != null then
       import ./vendorCargoLock.nix {
-        inherit pkgs outputHashes;
+        inherit pkgs outputHashes gitFetchModes;
         lockFile = cargoLock;
       }
     else throw "cargo-schnee buildPackage: cargoLock or cargoDeps required";

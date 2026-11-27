@@ -193,6 +193,39 @@ fn is_jobserver_build_dep(unit: &NixUnit) -> bool {
         .any(|(k, v)| k == "CARGO_PKG_NAME" && JOBSERVER_BUILD_DEPS.contains(&v.as_str()))
 }
 
+/// The tools Cargo names to every build script besides `RUSTC`, with the
+/// store paths a build script needs to run them.
+#[derive(Default)]
+pub(super) struct BuildScriptTools {
+    /// `CARGO`, set when `cargo` is on the planner's `PATH`.
+    pub(super) cargo: Option<String>,
+    /// `RUSTDOC`.
+    pub(super) rustdoc: String,
+    /// The closure of `cargo` and `rustdoc`.
+    pub(super) closure: Vec<String>,
+    /// `RUSTC_LINKER` for a build script whose `TARGET` is the cross target,
+    /// set when `CARGO_TARGET_<TRIPLE>_LINKER` configures that linker.
+    pub(super) target_linker: Option<String>,
+    /// The closure of `target_linker`.
+    pub(super) target_linker_closure: Vec<String>,
+}
+
+impl BuildScriptTools {
+    /// `target_linker` when `unit`'s build script runs for the cross target.
+    fn linker_for(&self, unit: &NixUnit) -> Option<&str> {
+        self.target_linker.as_deref().filter(|_| !unit.for_host)
+    }
+}
+
+/// The linker rustc gets for a unit that links for the cross target.
+pub(super) fn target_linker(target: &TargetConfig, cc_bin_dir: &str) -> String {
+    if target.is_msvc() {
+        format!("{}/lld-link", cc_bin_dir)
+    } else {
+        format!("{}/{}-gcc", cc_bin_dir, target.target_triple)
+    }
+}
+
 /// Build the derivation JSON for a single unit.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn construct_derivation(
@@ -257,6 +290,7 @@ pub(super) fn construct_derivation(
     // no extra plumbing.
     setup_scripts: &[String],
     references: &Policy<'_>,
+    build_script_tools: &BuildScriptTools,
 ) -> Result<serde_json::Value> {
     let unit = &units[idx];
     let coreutils_bin_dir = format!("{}/bin", coreutils_store);
@@ -313,6 +347,7 @@ pub(super) fn construct_derivation(
             &passthru_exports,
             src_store,
             setup_scripts,
+            build_script_tools,
         )?,
         UnitKind::Doc => build_doc_script(
             unit,
@@ -458,6 +493,12 @@ pub(super) fn construct_derivation(
     // Rustc closure includes rust-std (needed for sysroot libs like libproc_macro)
     for path in rustc_closure {
         input_srcs.insert(path.clone());
+    }
+    if unit.kind == UnitKind::BuildScriptRun {
+        input_srcs.extend(build_script_tools.closure.iter().cloned());
+        if build_script_tools.linker_for(unit).is_some() {
+            input_srcs.extend(build_script_tools.target_linker_closure.iter().cloned());
+        }
     }
     // clippy-driver's closure is added only to local units that actually run
     // clippy.  Adding it unconditionally would invalidate dep unit caches.
@@ -793,21 +834,14 @@ pub(super) fn build_compile_script(
         parts.extend(target_flags);
         // Explicitly tell rustc which linker to use for the target.
         if unit.needs_linker {
+            parts.push("-C".into());
+            parts.push(format!("linker={}", target_linker(target, cc_bin_dir)));
             if target.is_msvc() {
-                // MSVC: use lld-link (found in cc_bin_dir via find_cross_linker)
-                let linker = format!("{}/lld-link", cc_bin_dir);
-                parts.push("-C".into());
-                parts.push(format!("linker={}", linker));
                 // Statically link the MSVC CRT — the runtime DLLs
                 // (vcruntime140.dll, ucrtbase.dll) aren't available when
                 // cross-compiling from Linux.
                 parts.push("-C".into());
                 parts.push("target-feature=+crt-static".into());
-            } else {
-                // GNU: use {triple}-gcc
-                let linker = format!("{}/{}-gcc", cc_bin_dir, target.target_triple);
-                parts.push("-C".into());
-                parts.push(format!("linker={}", linker));
             }
         }
     }
@@ -1212,6 +1246,7 @@ fn build_run_script(
     src_store: &str,
     // Matched setup script store paths.  See `construct_derivation` doc.
     setup_scripts: &[String],
+    tools: &BuildScriptTools,
 ) -> Result<String> {
     // The build script compile derivation provides the binary
     let bs_compile_key = unit
@@ -1288,6 +1323,20 @@ fn build_run_script(
     };
     script.push_str("export OUT_DIR=$out/out_dir && ");
     script.push_str(&format!("export RUSTC={} && ", shell_quote(rustc_path)));
+    // cargo-schnee passes rustc neither `RUSTFLAGS` nor a wrapper, so the
+    // flags are empty and `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` stay
+    // unset, as Cargo leaves them when none is configured.
+    script.push_str("export CARGO_ENCODED_RUSTFLAGS= && ");
+    script.push_str(&format!(
+        "export RUSTDOC={} && ",
+        shell_quote(&tools.rustdoc)
+    ));
+    if let Some(cargo) = &tools.cargo {
+        script.push_str(&format!("export CARGO={} && ", shell_quote(cargo)));
+    }
+    if let Some(linker) = tools.linker_for(unit) {
+        script.push_str(&format!("export RUSTC_LINKER={} && ", shell_quote(linker)));
+    }
     script.push_str(&format!("export HOST={} && ", target.host_triple));
     script.push_str(&format!("export TARGET={} && ", effective_target));
     // The builder's core count, read when the script runs, so that the
@@ -2246,6 +2295,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[SETUP_A.to_string()],
+            &BuildScriptTools::default(),
         )
         .unwrap();
         let mkdir = script
@@ -2303,6 +2353,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
+            &BuildScriptTools::default(),
         )
         .unwrap();
         assert!(!script.contains("SCHNEE_AUX_DIR"));
@@ -2350,6 +2401,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
+            &BuildScriptTools::default(),
         )
         .unwrap();
         let jobs = |cores: &str| {
@@ -2368,6 +2420,98 @@ mod tests {
         assert_eq!(jobs("12"), "12");
         assert_eq!(jobs("3"), "3");
         assert_ne!(jobs("0"), "0");
+    }
+
+    /// The run script of a build script compiled for the host when
+    /// `for_host` is set, and for the cross target otherwise.
+    fn run_script_with_tools(for_host: bool, tools: &BuildScriptTools) -> String {
+        let mut bs_compile = make_doc_unit("my-lib", &[], &[], true);
+        bs_compile.kind = UnitKind::BuildScriptCompile;
+        bs_compile.key = "my-lib-bsc".into();
+        bs_compile.crate_types = vec!["bin".into()];
+        let mut run = make_doc_unit("my-lib", &[], &[], true);
+        run.kind = UnitKind::BuildScriptRun;
+        run.key = "my-lib-bsr".into();
+        run.build_script_compile_key = Some("my-lib-bsc".into());
+        run.for_host = for_host;
+        let units = vec![bs_compile, run];
+        let key_to_idx = HashMap::from([
+            ("my-lib-bsc".to_string(), 0_usize),
+            ("my-lib-bsr".to_string(), 1_usize),
+        ]);
+        let dep_drv_map = HashMap::from([(
+            "my-lib-bsc".to_string(),
+            "/nix/store/dddddddddddddddddddddddddddddddd-bs.drv".to_string(),
+        )]);
+        build_run_script(
+            &[],
+            &units[1],
+            &units,
+            &key_to_idx,
+            &dep_drv_map,
+            "/nix/store/coreutils/bin/mkdir",
+            "/nix/store/coreutils",
+            "/nix/store/rustc-bin/bin/rustc",
+            "/nix/store/cc/bin",
+            &None,
+            "",
+            &TargetConfig::with_target("aarch64-unknown-linux-gnu"),
+            &[],
+            &[],
+            &[],
+            &[],
+            SRC_STORE,
+            &[],
+            tools,
+        )
+        .unwrap()
+    }
+
+    fn test_tools() -> BuildScriptTools {
+        BuildScriptTools {
+            cargo: Some("/nix/store/cargo-bin/bin/cargo".into()),
+            rustdoc: "/nix/store/rustdoc-bin/bin/rustdoc".into(),
+            closure: vec![],
+            target_linker: Some("/nix/store/cross-cc/bin/aarch64-unknown-linux-gnu-gcc".into()),
+            target_linker_closure: vec![],
+        }
+    }
+
+    /// Cargo sets these for every build script, and av-scenechange's
+    /// unwraps `CARGO_ENCODED_RUSTFLAGS`.
+    #[test]
+    fn run_script_exports_cargo_tool_variables() {
+        let script = run_script_with_tools(false, &test_tools());
+        for export in [
+            "export CARGO_ENCODED_RUSTFLAGS= && ",
+            "export RUSTDOC=/nix/store/rustdoc-bin/bin/rustdoc && ",
+            "export CARGO=/nix/store/cargo-bin/bin/cargo && ",
+            "export RUSTC_LINKER=/nix/store/cross-cc/bin/aarch64-unknown-linux-gnu-gcc && ",
+        ] {
+            assert!(script.contains(export), "missing {export:?} in {script}");
+        }
+        assert!(!script.contains("RUSTC_WRAPPER"));
+        assert!(!script.contains("RUSTC_WORKSPACE_WRAPPER"));
+    }
+
+    /// cargo-schnee gives host units no linker, so their build scripts see
+    /// none either.
+    #[test]
+    fn host_run_script_has_no_rustc_linker() {
+        let script = run_script_with_tools(true, &test_tools());
+        assert!(!script.contains("RUSTC_LINKER"), "{script}");
+    }
+
+    /// Without `cargo` on the planner's `PATH`, `CARGO` stays unset rather
+    /// than naming a binary the sandbox cannot run.
+    #[test]
+    fn run_script_without_cargo_leaves_cargo_unset() {
+        let tools = BuildScriptTools {
+            cargo: None,
+            ..test_tools()
+        };
+        let script = run_script_with_tools(false, &tools);
+        assert!(!script.contains("export CARGO="), "{script}");
     }
 
     #[test]
@@ -2671,6 +2815,7 @@ mod tests {
             &[],
             &[],
             &test_policy(),
+            &BuildScriptTools::default(),
         )
         .unwrap();
         drv["env"]["__jobserver"].as_str().map(str::to_string)
@@ -2729,6 +2874,7 @@ mod tests {
             &[],
             &[],
             &test_policy(),
+            &BuildScriptTools::default(),
         )
         .unwrap()
     }
@@ -2914,6 +3060,7 @@ mod tests {
             &[],
             &[],
             &test_policy(),
+            &BuildScriptTools::default(),
         )
         .unwrap()
     }

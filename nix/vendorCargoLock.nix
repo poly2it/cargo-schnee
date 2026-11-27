@@ -14,6 +14,10 @@
   # Hashes keyed `"<name>-<version>"` for git dependencies that should be
   # fixed-output fetches. One hash covers every crate of its repository.
   outputHashes ? {},
+  # Fetch modes keyed by git URL as `Cargo.lock` spells it, each `"shallow"`
+  # or `"all-refs"`, for a repository whose host `defaultFetchMode`
+  # classifies wrongly.
+  gitFetchModes ? {},
 }:
 
 let
@@ -70,6 +74,23 @@ let
   repoKey = p: let g = parseGit p.source; in "${g.url}#${g.rev}";
   repos = builtins.groupBy repoKey gitPackages;
 
+  # Hosts that serve a commit no ref advertises to `git fetch <sha>`, each
+  # checked with a cold shallow fetch of a branch tip's parent. Other servers
+  # refuse such a want unless `uploadpack.allowReachableSHA1InWant` is set,
+  # see NixOS/nix#11012, and a failed fetch cannot be retried because
+  # `tryEval` does not catch fetcher errors.
+  shallowHosts = [ "github.com" "gitlab.com" "codeberg.org" "gitea.com" ];
+  hostOf = url:
+    let m = builtins.match "[^:]+://([^@/]*@)?([^/:]+).*" url;
+    in if m == null then null else lib.toLower (builtins.elemAt m 1);
+  defaultFetchMode = url:
+    if builtins.elem (hostOf url) shallowHosts then "shallow" else "all-refs";
+  fetchMode = url: gitFetchModes.${url} or (defaultFetchMode url);
+
+  gitUrls = lib.unique (map (p: (parseGit p.source).url) gitPackages);
+  unusedModes = lib.subtractLists gitUrls (builtins.attrNames gitFetchModes);
+  invalidModes = lib.filterAttrs (_: m: m != "shallow" && m != "all-refs") gitFetchModes;
+
   unusedHashes = lib.subtractLists (map nameVersion gitPackages) (builtins.attrNames outputHashes);
 
   replaceWorkspaceValues = pkgs.writers.writePython3 "replace-workspace-values" {
@@ -92,14 +113,11 @@ let
             sha256 = builtins.head hashes;
           }
         else
-          # `Cargo.lock` records only a commit for a git source, so it is
-          # fetched with `builtins.fetchGit` by that commit instead of
-          # needing an `outputHashes` entry.
-          builtins.fetchGit {
+          # See "Git dependencies" in the README.
+          builtins.fetchGit ({
             inherit (git) url rev;
-            allRefs = true;
             submodules = true;
-          };
+          } // (if fetchMode git.url == "shallow" then { shallow = true; } else { allRefs = true; }));
       repoName = lib.removeSuffix ".git" (baseNameOf git.url);
     in
     pkgs.runCommand "${repoName}-${builtins.substring 0 12 git.rev}" {
@@ -163,11 +181,22 @@ let
   gitSources = lib.unique (map (p: lib.head (lib.splitString "#" p.source)) gitPackages);
 in
 
+assert lib.assertMsg (invalidModes == {}) ''
+  gitFetchModes sets ${lib.concatStringsSep ", " (builtins.attrNames invalidModes)} to a mode other than "shallow" or "all-refs".
+'';
+assert lib.assertMsg (unusedModes == []) ''
+  gitFetchModes names ${lib.concatStringsSep ", " unusedModes}, but the lock has no git dependency from that URL.
+'';
 assert lib.assertMsg (unusedHashes == []) ''
   outputHashes names ${lib.concatStringsSep ", " unusedHashes}, but the lock has no such git dependency.
 '';
 
-pkgs.runCommand "cargo-vendor-dir" { passthru = { inherit lockFile; }; } ''
+pkgs.runCommand "cargo-vendor-dir" {
+  passthru = {
+    inherit lockFile;
+    gitFetchModes = lib.genAttrs gitUrls fetchMode;
+  };
+} ''
   mkdir -p $out/.cargo
   ln -s ${lockFile} $out/Cargo.lock
   cat ${registryVendor}/.cargo/config.toml > $out/.cargo/config.toml

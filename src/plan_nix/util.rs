@@ -92,14 +92,27 @@ pub(crate) fn which_command(name: &str) -> Result<PathBuf> {
     );
 }
 
+/// The variable that configures the linker for `target_triple`.
+pub(super) fn cross_linker_env_key(target_triple: &str) -> String {
+    format!(
+        "CARGO_TARGET_{}_LINKER",
+        target_triple.to_uppercase().replace('-', "_")
+    )
+}
+
+/// The store path that holds `path`, such as `/nix/store/<hash>-rust` for
+/// `/nix/store/<hash>-rust/bin/rustdoc`.
+pub(super) fn store_root(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/nix/store/")?;
+    let name = rest.split('/').next().filter(|n| !n.is_empty())?;
+    Some(format!("/nix/store/{name}"))
+}
+
 /// Find a cross-compilation linker for the given target triple.
 /// Checks CARGO_TARGET_{TRIPLE}_LINKER env var, then searches PATH.
 /// For MSVC targets, searches for lld-link; for GNU targets, searches for {triple}-gcc/cc.
 pub(super) fn find_cross_linker(target_triple: &str) -> Result<PathBuf> {
-    let env_key = format!(
-        "CARGO_TARGET_{}_LINKER",
-        target_triple.to_uppercase().replace('-', "_")
-    );
+    let env_key = cross_linker_env_key(target_triple);
     if let Ok(linker) = std::env::var(&env_key) {
         let path = PathBuf::from(&linker);
         if path.exists() {

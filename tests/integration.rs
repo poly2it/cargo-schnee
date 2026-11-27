@@ -849,6 +849,30 @@ fn fixture_build_script_home() {
     );
 }
 
+/// A build script sees `CARGO_ENCODED_RUSTFLAGS`, and can run the `RUSTDOC`
+/// and `CARGO` Cargo names to it.
+#[test]
+#[ignore]
+fn fixture_build_script_cargo_env() {
+    let fixture_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-script-cargo-env");
+    let manifest = fixture_dir.join("Cargo.toml");
+
+    clean_target(&fixture_dir);
+    run_schnee_build(&manifest);
+
+    let binary = fixture_dir.join("target/debug/build-script-cargo-env");
+    let output = Command::new(&binary)
+        .output()
+        .expect("Failed to run built binary");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("build-script-cargo-env ok: rustdoc ") && stdout.contains(", cargo "),
+        "Unexpected output: {stdout}"
+    );
+}
+
 /// Build script that copies directory trees from CARGO_MANIFEST_DIR (Nix store)
 /// preserving source permissions. Directories in the Nix store have 555 perms,
 /// so the copy creates read-only destination dirs. Writing into them must still
@@ -2164,6 +2188,149 @@ fn build_package_git_dependency_reads_its_repository() {
     let binary = Path::new(out.trim()).join("bin/consumer");
     let greeting = run_in(&fixture, &binary.to_string_lossy(), &[], &[]);
     assert_eq!(greeting.trim(), "hello from the repository root");
+}
+
+/// `gitFetchModes` fetches a git dependency on a commit that no ref of its
+/// repository advertises with a shallow fetch, and the vendor directory does
+/// not depend on the mode.
+#[test]
+#[ignore]
+fn build_package_git_dependency_fetches_commit_shallowly() {
+    let fixture = fresh_fixture_copy("git-dep-repository");
+    let repo = fixture.join("repo");
+    let consumer = fixture.join("consumer");
+    let bare = fixture.join("repo.git");
+    let _ = std::fs::remove_dir_all(fixture.join(".git"));
+
+    let git = |args: &[&str]| -> String {
+        let args: Vec<&str> = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .collect();
+        run_in(&repo, "git", &args, &[]).trim().to_string()
+    };
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    git(&["commit", "--quiet", "--allow-empty", "-m", "root"]);
+    git(&["checkout", "--quiet", "-b", "side"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "greeting"]);
+    let rev = git(&["rev-parse", "HEAD"]);
+    git(&["commit", "--quiet", "--allow-empty", "-m", "later"]);
+    git(&["checkout", "--quiet", "main"]);
+    // Nix reads a non-bare `file://` repository in place, so only a bare one
+    // goes through the fetch whose mode is under test.
+    run_in(
+        &fixture,
+        "git",
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            &repo.to_string_lossy(),
+            &bare.to_string_lossy(),
+        ],
+        &[],
+    );
+
+    let url = format!("file://{}", bare.display());
+    let manifest = consumer.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        text.replace(
+            "\"GREETING_REPO_URL\"",
+            &format!("\"{url}\", rev = \"{rev}\""),
+        ),
+    )
+    .unwrap();
+    let cargo_home = fixture.join("cargo-home");
+    run_in(
+        &consumer,
+        "cargo",
+        &["generate-lockfile"],
+        &[("CARGO_HOME", &cargo_home)],
+    );
+
+    let call = |function: &str, mode: Option<&str>| {
+        format!(
+            r#"let
+              schnee = builtins.getFlake "git+file://{root}";
+              pkgs = import schnee.inputs.nixpkgs {{ system = builtins.currentSystem; }};
+            in schnee.lib.{function} {{
+              inherit pkgs;
+              {args}
+              {modes}
+            }}"#,
+            root = env!("CARGO_MANIFEST_DIR"),
+            args = if function == "buildPackage" {
+                format!("src = {0}; cargoLock = {0}/Cargo.lock;", consumer.display())
+            } else {
+                format!("lockFile = {}/Cargo.lock;", consumer.display())
+            },
+            modes = mode.map_or(String::new(), |m| {
+                format!(r#"gitFetchModes."{url}" = "{m}";"#)
+            }),
+        )
+    };
+    let eval = |expr: String, cache: &Path| {
+        run_in(
+            &fixture,
+            "nix",
+            &["eval", "--impure", "--raw", "--expr", &expr],
+            &[("XDG_CACHE_HOME", cache)],
+        )
+    };
+
+    let default_mode = eval(
+        format!(
+            "({}).gitFetchModes.\"{url}\"",
+            call("vendorCargoLock", None)
+        ),
+        &fixture.join("cache-default"),
+    );
+    assert_eq!(
+        default_mode, "all-refs",
+        "a file:// host is not known to serve any commit"
+    );
+
+    let shallow_cache = fixture.join("cache-shallow");
+    let out = run_in(
+        &fixture,
+        "nix",
+        &[
+            "build",
+            "--impure",
+            "--no-link",
+            "--print-out-paths",
+            "--expr",
+            &call("buildPackage", Some("shallow")),
+        ],
+        &[("XDG_CACHE_HOME", &shallow_cache)],
+    );
+    let greeting = run_in(
+        &fixture,
+        &Path::new(out.trim()).join("bin/consumer").to_string_lossy(),
+        &[],
+        &[],
+    );
+    assert_eq!(greeting.trim(), "hello from the repository root");
+    let fetches: Vec<String> = std::fs::read_dir(shallow_cache.join("nix/gitv3"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.ends_with(".lock"))
+        .collect();
+    assert!(
+        !fetches.is_empty() && fetches.iter().all(|n| n.ends_with("-shallow")),
+        "expected only shallow fetches, found {fetches:?}"
+    );
+
+    let vendor_drv = |mode: &str| {
+        eval(
+            format!("({}).drvPath", call("vendorCargoLock", Some(mode))),
+            &fixture.join(format!("cache-vendor-{mode}")),
+        )
+    };
+    assert_eq!(vendor_drv("shallow"), vendor_drv("all-refs"));
 }
 
 /// A binary linked against enough crates that its rustc command line, with

@@ -33,8 +33,8 @@ pub use realise::realise_unit_outputs;
 pub use target_selection::TargetSelection;
 use unit_graph::{compute_topo_levels, extract_units_from_bcx};
 use util::{
-    find_cross_linker, find_sysroot_rlib, which_bash, which_clippy_driver, which_command_no_deref,
-    which_rustc, which_rustdoc,
+    cross_linker_env_key, find_cross_linker, find_sysroot_rlib, store_root, which_bash,
+    which_clippy_driver, which_command_no_deref, which_rustc, which_rustdoc,
 };
 
 use crate::source_tree::{ProjectSource, SourceTree};
@@ -2390,6 +2390,24 @@ pub fn run_plan_nix(
     {
         closure_store_paths.push(store.clone());
     }
+    // Cargo names `cargo` and `rustdoc` to every build script, so a build
+    // script that runs them needs their closures.
+    let cargo_bin = which_command_no_deref("cargo")
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    let rustdoc_bin = which_command_no_deref("rustdoc")
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "rustdoc".into());
+    let build_script_tool_stores: Vec<String> = cargo_bin
+        .iter()
+        .chain(std::iter::once(&rustdoc_bin))
+        .filter_map(|bin| store_root(bin))
+        .collect();
+    for store in &build_script_tool_stores {
+        if !closure_store_paths.contains(store) {
+            closure_store_paths.push(store.clone());
+        }
+    }
     if target.is_cross() && target_cc_store != host_cc_store {
         closure_store_paths.push(target_cc_store.clone());
     }
@@ -2569,6 +2587,28 @@ pub fn run_plan_nix(
         .get(&target_cc_store)
         .cloned()
         .unwrap_or_default();
+    let mut build_script_tool_closure: Vec<String> = build_script_tool_stores
+        .iter()
+        .flat_map(|store| closure_cache.get(store).cloned().unwrap_or_default())
+        .collect();
+    build_script_tool_closure.sort();
+    build_script_tool_closure.dedup();
+    // Cargo sets `RUSTC_LINKER` only for a configured linker, and
+    // cargo-schnee passes a linker only to cross-target units.
+    let target_linker = (target.is_cross()
+        && std::env::var_os(cross_linker_env_key(&target.target_triple)).is_some())
+    .then(|| derivation::target_linker(target, &target_cc_bin_dir));
+    let build_script_tools = derivation::BuildScriptTools {
+        cargo: cargo_bin,
+        rustdoc: rustdoc_bin,
+        closure: build_script_tool_closure,
+        target_linker_closure: if target_linker.is_some() {
+            target_cc_closure.clone()
+        } else {
+            Vec::new()
+        },
+        target_linker,
+    };
     let mut native_lib_closure: Vec<String> = Vec::new();
     for store in &native_lib_stores {
         for p in closure_cache.get(store).into_iter().flatten() {
@@ -2784,6 +2824,7 @@ pub fn run_plan_nix(
                 path_prefix_remaps,
                 &setup_scripts,
                 &reference_policy,
+                &build_script_tools,
             )?;
             tracing::debug!(
                 "Adding derivation for {}: {}",

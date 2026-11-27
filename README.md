@@ -147,6 +147,47 @@ the final `/nix/store/<hash>-<name>` path. This is the same algorithm Nix
 itself uses internally. If the computed path already exists in `/nix/store/`,
 the subprocess is skipped entirely.
 
+#### Git dependencies
+
+`lib.vendorCargoLock` and `lib.buildPackage` vendor each git repository in
+`Cargo.lock` once per commit, as a whole checkout with its submodules. Without
+an `outputHashes` entry, `builtins.fetchGit` fetches the commit during
+evaluation, because `Cargo.lock` records the commit but no content hash, and
+the daemon can only fetch a fixed-output derivation whose hash is known
+before the build starts. The evaluator fetches one repository at a time into
+`~/.cache/nix/gitv3`, and the daemon does not report that work.
+
+A fetch is shallow when the repository's host serves a commit that no ref
+advertises, which holds for github.com, gitlab.com, codeberg.org and
+gitea.com. Any other host is fetched with `allRefs`, which downloads every
+ref and its history. A plain git server refuses to send an unadvertised
+commit unless `uploadpack.allowReachableSHA1InWant` is set, see
+[NixOS/nix#11012](https://github.com/NixOS/nix/issues/11012), and Nix cannot
+retry a failed fetch within one evaluation. `gitFetchModes` overrides the
+rule for a repository, keyed by its URL as `Cargo.lock` spells it:
+
+```nix
+cargo-schnee.lib.buildPackage {
+  inherit pkgs src;
+  cargoLock = ./Cargo.lock;
+  gitFetchModes."https://git.example.com/team/crate" = "shallow";
+}
+```
+
+Nix 2.35 fetches every submodule with all its refs, whatever the parent's
+mode.
+
+An `outputHashes` entry, keyed `"<name>-<version>"` for any crate of the
+repository, turns its fetch into a fixed-output derivation. The daemon then
+runs the fetch in parallel with other builds and reports it, and a binary
+cache can serve the checkout.
+
+Hash-free fetching in the daemon needs a content address that follows from
+the commit itself, which
+[NixOS/nix#16727](https://github.com/NixOS/nix/issues/16727) proposes. With
+it, cargo-schnee could emit one fetch derivation per repository from
+`Cargo.lock` alone.
+
 ### Unit graph extraction
 
 cargo-schnee uses the `cargo` crate as a Rust library. Cargo's internal build
