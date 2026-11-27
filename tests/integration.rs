@@ -894,6 +894,25 @@ fn fixture_config_rustflags() {
     );
 }
 
+/// The `[env]` table of `.cargo/config.toml` reaches build scripts and
+/// rustc of a workspace member, a relative value names a directory outside
+/// the member that the unit can read, and Cargo's own variables win over
+/// it.
+#[test]
+#[ignore]
+fn fixture_config_env() {
+    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config-env");
+    clean_target(&fixture_dir);
+    run_schnee_build(&fixture_dir.join("Cargo.toml"));
+    let output = Command::new(fixture_dir.join("target/debug/config-env"))
+        .output()
+        .expect("Failed to run built binary");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "from the data directory"
+    );
+}
+
 /// Build script that copies directory trees from CARGO_MANIFEST_DIR (Nix store)
 /// preserving source permissions. Directories in the Nix store have 555 perms,
 /// so the copy creates read-only destination dirs. Writing into them must still

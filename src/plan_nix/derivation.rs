@@ -210,6 +210,12 @@ pub(super) struct CargoContext {
     /// script's `cargo::rustc-env=RUSTC_BOOTSTRAP` with a warning, where a
     /// stable or beta Cargo fails the build.
     pub(super) nightly: bool,
+    /// The `[env]` table, which Cargo applies to every process it starts
+    /// without replacing a variable it sets itself.
+    pub(super) config_env: Vec<(String, String)>,
+    /// The store holding the project paths `config_env` names, which every
+    /// unit takes as an input.
+    pub(super) config_env_store: Option<String>,
     /// `RUSTC_LINKER` for a build script whose `TARGET` is the cross target,
     /// set when `CARGO_TARGET_<TRIPLE>_LINKER` configures that linker.
     pub(super) target_linker: Option<String>,
@@ -403,6 +409,12 @@ pub(super) fn construct_derivation(
     {
         env.insert("CARGO".into(), serde_json::Value::String(cargo.clone()));
     }
+    // The script exports every variable Cargo sets, so those replace an
+    // `[env]` value of the same name, as in Cargo.
+    for (name, value) in &cargo_context.config_env {
+        env.entry(name.clone())
+            .or_insert(serde_json::Value::String(value.clone()));
+    }
     env.insert(
         "preferLocalBuild".into(),
         serde_json::Value::String("1".into()),
@@ -509,6 +521,7 @@ pub(super) fn construct_derivation(
     if cargo_context.cargo.is_some() {
         input_srcs.extend(cargo_context.cargo_closure.iter().cloned());
     }
+    input_srcs.extend(cargo_context.config_env_store.iter().cloned());
     if unit.kind == UnitKind::BuildScriptRun {
         input_srcs.extend(cargo_context.rustdoc_closure.iter().cloned());
         if cargo_context.linker_for(unit).is_some() {
@@ -2572,6 +2585,8 @@ mod tests {
             cargo_closure: vec![],
             rustdoc_closure: vec![],
             nightly: false,
+            config_env: vec![],
+            config_env_store: None,
             target_linker: Some("/nix/store/cross-cc/bin/aarch64-unknown-linux-gnu-gcc".into()),
             target_linker_closure: vec![],
         }

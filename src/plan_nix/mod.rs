@@ -103,12 +103,7 @@ impl TargetConfig {
             return Ok(Self::with_target(triple));
         }
         let home = tempfile::tempdir()?;
-        let mut gctx = GlobalContext::new(
-            cargo::core::Shell::new(),
-            project_dir.to_path_buf(),
-            home.path().to_path_buf(),
-        );
-        gctx.set_env(env);
+        let gctx = planner_gctx(project_dir, home.path(), env);
         let kinds = cargo::core::compiler::CompileKind::from_requested_targets(&gctx, &[])?;
         match kinds.as_slice() {
             [cargo::core::compiler::CompileKind::Host] => Ok(Self::native()),
@@ -2062,6 +2057,58 @@ pub type PlanOutput = (
     Vec<(String, String)>,
 );
 
+/// A `GlobalContext` that reads Cargo's configuration as the planner does:
+/// from `project_dir` upwards, with an empty Cargo home at `home`, and with
+/// `env` as its environment.
+fn planner_gctx(project_dir: &Path, home: &Path, env: HashMap<String, String>) -> GlobalContext {
+    let mut gctx = GlobalContext::new(
+        cargo::core::Shell::new(),
+        project_dir.to_path_buf(),
+        home.to_path_buf(),
+    );
+    gctx.set_env(env);
+    gctx
+}
+
+/// One entry of the `[env]` table in `.cargo/config.toml`, as Cargo
+/// resolved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigEnvValue {
+    /// A value used as written.
+    Literal(String),
+    /// A path relative to the project's root.
+    Source(String),
+}
+
+/// The `[env]` table of the Cargo configuration in `project_dir`, resolved
+/// as Cargo resolves it, sorted by name. A value inside `project_dir`, such
+/// as a `relative = true` one, becomes a path relative to it.
+fn config_env(
+    project_dir: &Path,
+    env: HashMap<String, String>,
+) -> Result<Vec<(String, ConfigEnvValue)>> {
+    let home = tempfile::tempdir()?;
+    let gctx = planner_gctx(project_dir, home.path(), env);
+    let mut entries: Vec<(String, ConfigEnvValue)> = gctx
+        .env_config()?
+        .iter()
+        .map(|(name, value)| {
+            let value = value.to_string_lossy();
+            let inside = Path::new(value.as_ref())
+                .strip_prefix(project_dir)
+                .ok()
+                .map(|rel| rel.to_string_lossy().into_owned());
+            let value = match inside {
+                Some(rel) => ConfigEnvValue::Source(rel),
+                None => ConfigEnvValue::Literal(value.into_owned()),
+            };
+            (name.clone(), value)
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
 // Each parameter is one independent setting of the build pipeline, and
 // sibling branches add parameters here, so a parameter struct is left for
 // once those merge. `run_build_pipeline` carries the same allow.
@@ -2638,12 +2685,54 @@ pub fn run_plan_nix(
     let target_linker = (target.is_cross()
         && std::env::var_os(cross_linker_env_key(&target.target_triple)).is_some())
     .then(|| derivation::target_linker(target, &target_cc_bin_dir));
+    // A unit only holds its own slice of the project, so the paths the
+    // `[env]` table names go into one store of their own, at their place in
+    // the project, which every unit takes as an input.
+    let config_entries = config_env(project_dir.unwrap_or(src), std::env::vars().collect())?;
+    let config_env_store = {
+        let named: Vec<&Path> = config_entries
+            .iter()
+            .filter_map(|(_, v)| match v {
+                ConfigEnvValue::Source(rel) => Some(Path::new(rel.as_str())),
+                ConfigEnvValue::Literal(_) => None,
+            })
+            .collect();
+        let files: HashSet<PathBuf> = project
+            .tree
+            .files()
+            .filter(|f| named.iter().any(|rel| f.starts_with(rel)))
+            .map(Path::to_path_buf)
+            .collect();
+        if named.is_empty() {
+            None
+        } else {
+            Some(add_source_tree(
+                &mut daemon,
+                "cargo-config-env",
+                &project.tree.select(&files),
+            )?)
+        }
+    };
+    let config_env: Vec<(String, String)> = config_entries
+        .into_iter()
+        .map(|(name, value)| {
+            let value = match (value, &config_env_store) {
+                (ConfigEnvValue::Literal(v), _) => v,
+                (ConfigEnvValue::Source(rel), Some(store)) if rel.is_empty() => store.clone(),
+                (ConfigEnvValue::Source(rel), Some(store)) => format!("{store}/{rel}"),
+                (ConfigEnvValue::Source(_), None) => unreachable!("a source value names a path"),
+            };
+            (name, value)
+        })
+        .collect();
     let cargo_context = derivation::CargoContext {
         cargo: cargo_bin,
         cargo_closure: closure_of(&cargo_store),
         rustdoc: rustdoc_bin,
         rustdoc_closure: closure_of(&rustdoc_store),
         nightly: rustc_is_nightly(&rustc_path)?,
+        config_env,
+        config_env_store,
         target_linker_closure: if target_linker.is_some() {
             target_cc_closure.clone()
         } else {
@@ -3221,6 +3310,26 @@ mod tests {
         // nixpkgs' build environment sets `CARGO_BUILD_TARGET`, which
         // Cargo prefers over the configuration under test.
         TargetConfig::resolve_in_env(explicit, dir.path(), HashMap::new())
+    }
+
+    /// A relative `[env]` value becomes a path inside the source, and a
+    /// plain one stays as written.
+    #[test]
+    fn config_env_separates_source_paths_from_literals() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".cargo")).unwrap();
+        std::fs::write(
+            dir.path().join(".cargo/config.toml"),
+            "[env]\nPLAIN = \"x\"\nDATA = { value = \"data\", relative = true }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config_env(dir.path(), HashMap::new()).unwrap(),
+            vec![
+                ("DATA".to_string(), ConfigEnvValue::Source("data".into())),
+                ("PLAIN".to_string(), ConfigEnvValue::Literal("x".into())),
+            ]
+        );
     }
 
     /// A target set by `[build] target` is the target, as in Cargo.
