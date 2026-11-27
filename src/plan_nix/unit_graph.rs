@@ -779,11 +779,19 @@ pub(super) fn compute_cargo_envs(unit: &Unit) -> Vec<(String, String)> {
             "CARGO_PKG_VERSION_PRE".into(),
             pkg.version().pre.to_string(),
         ),
-        (
-            "CARGO_CRATE_NAME".into(),
-            unit.target.name().replace('-', "_"),
-        ),
     ];
+    // Cargo names the crate and binary to rustc only, so a build-script run
+    // sees neither.
+    if !unit.mode.is_run_custom_build() {
+        envs.push(("CARGO_CRATE_NAME".into(), unit.target.crate_name()));
+        if unit.target.is_executable() {
+            let name = unit
+                .target
+                .binary_filename()
+                .unwrap_or_else(|| unit.target.name().to_string());
+            envs.push(("CARGO_BIN_NAME".into(), name));
+        }
+    }
     // Cargo sets every metadata variable, empty for a field the manifest
     // leaves out, so a build script or `env!` may read any of them.
     envs.extend(

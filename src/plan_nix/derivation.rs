@@ -193,16 +193,23 @@ fn is_jobserver_build_dep(unit: &NixUnit) -> bool {
         .any(|(k, v)| k == "CARGO_PKG_NAME" && JOBSERVER_BUILD_DEPS.contains(&v.as_str()))
 }
 
-/// The tools Cargo names to every build script besides `RUSTC`, with the
-/// store paths a build script needs to run them.
+/// What Cargo itself contributes to a unit's environment beyond the
+/// package: the tools it names, with the store paths a unit needs to run
+/// them, and the channel that decides how it treats `RUSTC_BOOTSTRAP`.
 #[derive(Default)]
-pub(super) struct BuildScriptTools {
+pub(super) struct CargoContext {
     /// `CARGO`, set when `cargo` is on the planner's `PATH`.
     pub(super) cargo: Option<String>,
-    /// `RUSTDOC`.
+    /// The closure of `cargo`.
+    pub(super) cargo_closure: Vec<String>,
+    /// `RUSTDOC`, which Cargo names to build scripts.
     pub(super) rustdoc: String,
-    /// The closure of `cargo` and `rustdoc`.
-    pub(super) closure: Vec<String>,
+    /// The closure of `rustdoc`.
+    pub(super) rustdoc_closure: Vec<String>,
+    /// Whether rustc is a nightly or dev build. Cargo then ignores a build
+    /// script's `cargo::rustc-env=RUSTC_BOOTSTRAP` with a warning, where a
+    /// stable or beta Cargo fails the build.
+    pub(super) nightly: bool,
     /// `RUSTC_LINKER` for a build script whose `TARGET` is the cross target,
     /// set when `CARGO_TARGET_<TRIPLE>_LINKER` configures that linker.
     pub(super) target_linker: Option<String>,
@@ -210,7 +217,7 @@ pub(super) struct BuildScriptTools {
     pub(super) target_linker_closure: Vec<String>,
 }
 
-impl BuildScriptTools {
+impl CargoContext {
     /// `target_linker` when `unit`'s build script runs for the cross target.
     fn linker_for(&self, unit: &NixUnit) -> Option<&str> {
         self.target_linker.as_deref().filter(|_| !unit.for_host)
@@ -290,7 +297,7 @@ pub(super) fn construct_derivation(
     // no extra plumbing.
     setup_scripts: &[String],
     references: &Policy<'_>,
-    build_script_tools: &BuildScriptTools,
+    cargo_context: &CargoContext,
 ) -> Result<serde_json::Value> {
     let unit = &units[idx];
     let coreutils_bin_dir = format!("{}/bin", coreutils_store);
@@ -347,7 +354,7 @@ pub(super) fn construct_derivation(
             &passthru_exports,
             src_store,
             setup_scripts,
-            build_script_tools,
+            cargo_context,
         )?,
         UnitKind::Doc => build_doc_script(
             unit,
@@ -391,6 +398,11 @@ pub(super) fn construct_derivation(
         "out".into(),
         serde_json::Value::String(self_placeholder("out")),
     );
+    if unit.kind != UnitKind::BuildScriptRun
+        && let Some(cargo) = &cargo_context.cargo
+    {
+        env.insert("CARGO".into(), serde_json::Value::String(cargo.clone()));
+    }
     env.insert(
         "preferLocalBuild".into(),
         serde_json::Value::String("1".into()),
@@ -494,10 +506,13 @@ pub(super) fn construct_derivation(
     for path in rustc_closure {
         input_srcs.insert(path.clone());
     }
+    if cargo_context.cargo.is_some() {
+        input_srcs.extend(cargo_context.cargo_closure.iter().cloned());
+    }
     if unit.kind == UnitKind::BuildScriptRun {
-        input_srcs.extend(build_script_tools.closure.iter().cloned());
-        if build_script_tools.linker_for(unit).is_some() {
-            input_srcs.extend(build_script_tools.target_linker_closure.iter().cloned());
+        input_srcs.extend(cargo_context.rustdoc_closure.iter().cloned());
+        if cargo_context.linker_for(unit).is_some() {
+            input_srcs.extend(cargo_context.target_linker_closure.iter().cloned());
         }
     }
     // clippy-driver's closure is added only to local units that actually run
@@ -1009,6 +1024,10 @@ pub(super) fn build_compile_script(
         "export CARGO_MANIFEST_DIR={} && ",
         shell_quote(manifest_dir_for_compile)
     ));
+    script.push_str(&format!(
+        "export CARGO_MANIFEST_PATH={}/Cargo.toml && ",
+        shell_quote(manifest_dir_for_compile)
+    ));
 
     let mkdir_path = format!("{}/mkdir", coreutils_bin_dir);
     // The mkdir stays ahead of the setup hook so `$out` (and thereby
@@ -1167,6 +1186,10 @@ fn build_doc_script(
         "export CARGO_MANIFEST_DIR={} && ",
         shell_quote(&unit.manifest_dir)
     ));
+    script.push_str(&format!(
+        "export CARGO_MANIFEST_PATH={}/Cargo.toml && ",
+        shell_quote(&unit.manifest_dir)
+    ));
 
     let mkdir_path = format!("{}/mkdir", coreutils_bin_dir);
     let cat_path = format!("{}/cat", coreutils_bin_dir);
@@ -1212,8 +1235,24 @@ const MISSING_INPUT_REPORT: &str = concat!(
 /// becomes `cargo:KEY=VALUE`, and `cargo::error=` has no `cargo:` form, so it
 /// stays as written. The fragment uses pure bash because `sed` is not in the
 /// sandbox `PATH`.
+/// The fragment that normalises a build script's `$out/output` to the old
+/// `cargo:` syntax and maps the writable workdir back to the manifest dir.
+///
+/// Cargo never passes a build script's `RUSTC_BOOTSTRAP` to rustc. A
+/// nightly Cargo warns and goes on, and any other Cargo fails the build.
+fn output_rewrite(nightly: bool) -> String {
+    let bootstrap = if nightly {
+        r#"printf 'warning: Cannot set `RUSTC_BOOTSTRAP=%s` from the build script of `%s`.\n' "${_line#*RUSTC_BOOTSTRAP=}" "$CARGO_PKG_NAME" >&2; continue"#
+    } else {
+        r#"printf 'error: Cannot set `RUSTC_BOOTSTRAP=%s` from the build script of `%s`.\nnote: Crates cannot set `RUSTC_BOOTSTRAP` themselves, as doing so would subvert the stability guarantees of Rust for your project.\n' "${_line#*RUSTC_BOOTSTRAP=}" "$CARGO_PKG_NAME" >&2; exit 1"#
+    };
+    format!(
+        r#" && _tmp=$out/output.tmp && while IFS= read -r _line; do case "$_line" in cargo:rustc-env=RUSTC_BOOTSTRAP=*|cargo::rustc-env=RUSTC_BOOTSTRAP=*) {bootstrap} ;; esac;{OUTPUT_REWRITE}"#
+    )
+}
+
+/// The body of [`output_rewrite`]'s loop after the `RUSTC_BOOTSTRAP` check.
 const OUTPUT_REWRITE: &str = concat!(
-    r#" && _tmp=$out/output.tmp && while IFS= read -r _line; do"#,
     r#" case "$_line" in"#,
     r#" cargo::metadata=*) _line="cargo:${_line#cargo::metadata=}" ;;"#,
     r#" cargo::error=*) ;;"#,
@@ -1246,7 +1285,7 @@ fn build_run_script(
     src_store: &str,
     // Matched setup script store paths.  See `construct_derivation` doc.
     setup_scripts: &[String],
-    tools: &BuildScriptTools,
+    tools: &CargoContext,
 ) -> Result<String> {
     // The build script compile derivation provides the binary
     let bs_compile_key = unit
@@ -1358,6 +1397,10 @@ fn build_run_script(
     for (key, val) in effective_cfg_envs {
         script.push_str(&format!("export {}={} && ", key, shell_quote(val)));
     }
+    script.push_str(&format!(
+        "export CARGO_CFG_FEATURE={} && ",
+        shell_quote(&unit.features.join(","))
+    ));
     // Cargo derives `debug_assertions` from the profile, not from the
     // target, so `extract_cfg_envs` leaves it out and it is set here.
     if unit.profile.debug_assertions {
@@ -1508,7 +1551,7 @@ fn build_run_script(
     if unit.is_local {
         script.push_str(MISSING_INPUT_REPORT);
     }
-    script.push_str(OUTPUT_REWRITE);
+    script.push_str(&output_rewrite(tools.nightly));
 
     Ok(script)
 }
@@ -1667,6 +1710,56 @@ mod tests {
         assert!(run(0).status.success());
     }
 
+    /// Run [`output_rewrite`] over a build script output that sets
+    /// `RUSTC_BOOTSTRAP`, returning the run and the rewritten output.
+    fn rewrite_bootstrap(nightly: bool) -> (std::process::Output, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(
+            dir.join("output"),
+            "cargo:rustc-env=KEEP=1\ncargo::rustc-env=RUSTC_BOOTSTRAP=1\n",
+        )
+        .unwrap();
+        let run = Command::new("bash")
+            .arg("-c")
+            .arg(format!("true{}", output_rewrite(nightly)))
+            .env("out", dir)
+            .env("_bs_workdir", "/work")
+            .env("_orig_manifest_dir", "/nix/store/src")
+            .env("CARGO_PKG_NAME", "probe")
+            .output()
+            .unwrap();
+        let output = std::fs::read_to_string(dir.join("output")).unwrap_or_default();
+        (run, output)
+    }
+
+    /// A stable Cargo refuses a build script's `RUSTC_BOOTSTRAP`.
+    #[test]
+    fn output_rewrite_fails_on_rustc_bootstrap_for_stable() {
+        let (run, _) = rewrite_bootstrap(false);
+        assert!(!run.status.success());
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.contains(
+                "error: Cannot set `RUSTC_BOOTSTRAP=1` from the build script of `probe`."
+            ),
+            "{stderr}"
+        );
+    }
+
+    /// A nightly Cargo drops a build script's `RUSTC_BOOTSTRAP` with a
+    /// warning and keeps every other directive.
+    #[test]
+    fn output_rewrite_drops_rustc_bootstrap_for_nightly() {
+        let (run, output) = rewrite_bootstrap(true);
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(output, "cargo:rustc-env=KEEP=1\n");
+        assert!(
+            String::from_utf8_lossy(&run.stderr)
+                .contains("warning: Cannot set `RUSTC_BOOTSTRAP=1`")
+        );
+    }
+
     #[test]
     fn output_rewrite_maps_double_colon_directives_to_single_colon() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1685,7 +1778,7 @@ mod tests {
         .unwrap();
         let run = Command::new("bash")
             .arg("-c")
-            .arg(format!("true{OUTPUT_REWRITE}"))
+            .arg(format!("true{}", output_rewrite(false)))
             .env("out", dir)
             .env("_bs_workdir", "/work")
             .env("_orig_manifest_dir", "/nix/store/src")
@@ -2295,7 +2388,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[SETUP_A.to_string()],
-            &BuildScriptTools::default(),
+            &CargoContext::default(),
         )
         .unwrap();
         let mkdir = script
@@ -2353,7 +2446,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
-            &BuildScriptTools::default(),
+            &CargoContext::default(),
         )
         .unwrap();
         assert!(!script.contains("SCHNEE_AUX_DIR"));
@@ -2401,7 +2494,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
-            &BuildScriptTools::default(),
+            &CargoContext::default(),
         )
         .unwrap();
         let jobs = |cores: &str| {
@@ -2424,7 +2517,7 @@ mod tests {
 
     /// The run script of a build script compiled for the host when
     /// `for_host` is set, and for the cross target otherwise.
-    fn run_script_with_tools(for_host: bool, tools: &BuildScriptTools) -> String {
+    fn run_script_with_tools(for_host: bool, tools: &CargoContext) -> String {
         let mut bs_compile = make_doc_unit("my-lib", &[], &[], true);
         bs_compile.kind = UnitKind::BuildScriptCompile;
         bs_compile.key = "my-lib-bsc".into();
@@ -2467,11 +2560,13 @@ mod tests {
         .unwrap()
     }
 
-    fn test_tools() -> BuildScriptTools {
-        BuildScriptTools {
+    fn test_tools() -> CargoContext {
+        CargoContext {
             cargo: Some("/nix/store/cargo-bin/bin/cargo".into()),
             rustdoc: "/nix/store/rustdoc-bin/bin/rustdoc".into(),
-            closure: vec![],
+            cargo_closure: vec![],
+            rustdoc_closure: vec![],
+            nightly: false,
             target_linker: Some("/nix/store/cross-cc/bin/aarch64-unknown-linux-gnu-gcc".into()),
             target_linker_closure: vec![],
         }
@@ -2487,6 +2582,7 @@ mod tests {
             "export RUSTDOC=/nix/store/rustdoc-bin/bin/rustdoc && ",
             "export CARGO=/nix/store/cargo-bin/bin/cargo && ",
             "export RUSTC_LINKER=/nix/store/cross-cc/bin/aarch64-unknown-linux-gnu-gcc && ",
+            "export CARGO_CFG_FEATURE='' && ",
         ] {
             assert!(script.contains(export), "missing {export:?} in {script}");
         }
@@ -2506,7 +2602,7 @@ mod tests {
     /// than naming a binary the sandbox cannot run.
     #[test]
     fn run_script_without_cargo_leaves_cargo_unset() {
-        let tools = BuildScriptTools {
+        let tools = CargoContext {
             cargo: None,
             ..test_tools()
         };
@@ -2815,7 +2911,7 @@ mod tests {
             &[],
             &[],
             &test_policy(),
-            &BuildScriptTools::default(),
+            &CargoContext::default(),
         )
         .unwrap();
         drv["env"]["__jobserver"].as_str().map(str::to_string)
@@ -2874,7 +2970,7 @@ mod tests {
             &[],
             &[],
             &test_policy(),
-            &BuildScriptTools::default(),
+            &CargoContext::default(),
         )
         .unwrap()
     }
@@ -3060,7 +3156,7 @@ mod tests {
             &[],
             &[],
             &test_policy(),
-            &BuildScriptTools::default(),
+            &CargoContext::default(),
         )
         .unwrap()
     }

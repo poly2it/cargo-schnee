@@ -27,7 +27,17 @@ fn main() {
     ] {
         assert_eq!(env::var(empty).as_deref(), Ok(""), "{empty}");
     }
-    for unset in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTC_LINKER"] {
+    assert_eq!(
+        env::var("CARGO_CFG_FEATURE").as_deref(),
+        Ok("default,two-words")
+    );
+    // Cargo names the crate only to rustc, not to the script it runs.
+    for unset in [
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTC_LINKER",
+        "CARGO_CRATE_NAME",
+    ] {
         assert!(env::var_os(unset).is_none(), "{unset} is set");
     }
     let rustdoc = version("RUSTDOC");

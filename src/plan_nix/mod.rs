@@ -33,8 +33,8 @@ pub use realise::realise_unit_outputs;
 pub use target_selection::TargetSelection;
 use unit_graph::{compute_topo_levels, extract_units_from_bcx};
 use util::{
-    cross_linker_env_key, find_cross_linker, find_sysroot_rlib, store_root, which_bash,
-    which_clippy_driver, which_command_no_deref, which_rustc, which_rustdoc,
+    cross_linker_env_key, find_cross_linker, find_sysroot_rlib, rustc_is_nightly, store_root,
+    which_bash, which_clippy_driver, which_command_no_deref, which_rustc, which_rustdoc,
 };
 
 use crate::source_tree::{ProjectSource, SourceTree};
@@ -2398,12 +2398,9 @@ pub fn run_plan_nix(
     let rustdoc_bin = which_command_no_deref("rustdoc")
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "rustdoc".into());
-    let build_script_tool_stores: Vec<String> = cargo_bin
-        .iter()
-        .chain(std::iter::once(&rustdoc_bin))
-        .filter_map(|bin| store_root(bin))
-        .collect();
-    for store in &build_script_tool_stores {
+    let cargo_store = cargo_bin.as_deref().and_then(store_root);
+    let rustdoc_store = store_root(&rustdoc_bin);
+    for store in cargo_store.iter().chain(&rustdoc_store) {
         if !closure_store_paths.contains(store) {
             closure_store_paths.push(store.clone());
         }
@@ -2587,21 +2584,23 @@ pub fn run_plan_nix(
         .get(&target_cc_store)
         .cloned()
         .unwrap_or_default();
-    let mut build_script_tool_closure: Vec<String> = build_script_tool_stores
-        .iter()
-        .flat_map(|store| closure_cache.get(store).cloned().unwrap_or_default())
-        .collect();
-    build_script_tool_closure.sort();
-    build_script_tool_closure.dedup();
+    let closure_of = |store: &Option<String>| {
+        store
+            .as_ref()
+            .and_then(|s| closure_cache.get(s).cloned())
+            .unwrap_or_default()
+    };
     // Cargo sets `RUSTC_LINKER` only for a configured linker, and
     // cargo-schnee passes a linker only to cross-target units.
     let target_linker = (target.is_cross()
         && std::env::var_os(cross_linker_env_key(&target.target_triple)).is_some())
     .then(|| derivation::target_linker(target, &target_cc_bin_dir));
-    let build_script_tools = derivation::BuildScriptTools {
+    let cargo_context = derivation::CargoContext {
         cargo: cargo_bin,
+        cargo_closure: closure_of(&cargo_store),
         rustdoc: rustdoc_bin,
-        closure: build_script_tool_closure,
+        rustdoc_closure: closure_of(&rustdoc_store),
+        nightly: rustc_is_nightly(&rustc_path)?,
         target_linker_closure: if target_linker.is_some() {
             target_cc_closure.clone()
         } else {
@@ -2824,7 +2823,7 @@ pub fn run_plan_nix(
                 path_prefix_remaps,
                 &setup_scripts,
                 &reference_policy,
-                &build_script_tools,
+                &cargo_context,
             )?;
             tracing::debug!(
                 "Adding derivation for {}: {}",

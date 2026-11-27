@@ -849,9 +849,9 @@ fn fixture_build_script_home() {
     );
 }
 
-/// A build script sees `CARGO_ENCODED_RUSTFLAGS` and every package metadata
-/// variable, and can run the `RUSTDOC` and `CARGO` Cargo names to it. The
-/// binary reads `CARGO_PKG_HOMEPAGE` with `env!`.
+/// A build script sees the variables Cargo gives it, and can run the
+/// `RUSTDOC` and `CARGO` Cargo names to it. The binary reads the variables
+/// Cargo gives rustc with `env!`.
 #[test]
 #[ignore]
 fn fixture_build_script_cargo_env() {

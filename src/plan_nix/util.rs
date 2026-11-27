@@ -92,6 +92,21 @@ pub(crate) fn which_command(name: &str) -> Result<PathBuf> {
     );
 }
 
+/// Whether `rustc` is a nightly or dev build, read from the `release` line
+/// of `rustc -vV`.
+pub(super) fn rustc_is_nightly(rustc: &Path) -> Result<bool> {
+    let out = std::process::Command::new(rustc)
+        .arg("-vV")
+        .output()
+        .with_context(|| format!("Failed to run {} -vV", rustc.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let release = text
+        .lines()
+        .find_map(|l| l.strip_prefix("release: "))
+        .ok_or_else(|| anyhow::anyhow!("{} -vV printed no release line", rustc.display()))?;
+    Ok(release.ends_with("-nightly") || release.ends_with("-dev"))
+}
+
 /// The variable that configures the linker for `target_triple`.
 pub(super) fn cross_linker_env_key(target_triple: &str) -> String {
     format!(
