@@ -19,6 +19,7 @@ const fn ends_with(s: &str, suffix: &str) -> bool {
 const _: () = assert!(ends_with(env!("CARGO_BIN_NAME"), "build-script-cargo-env"));
 const _: () = assert!(ends_with(env!("CARGO_MANIFEST_PATH"), "/Cargo.toml"));
 const _: () = assert!(ends_with(env!("CARGO"), "/cargo"));
+const _: () = assert!(ends_with(env!("CARGO_PRIMARY_PACKAGE"), "1"));
 
 fn main() {
     println!(

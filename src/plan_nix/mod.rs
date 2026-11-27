@@ -704,6 +704,24 @@ fn unit_package_name(unit: &NixUnit) -> &str {
         .unwrap_or("")
 }
 
+/// Give `CARGO_PRIMARY_PACKAGE=1` to every rustc unit of a package that a
+/// root belongs to, as Cargo does for the packages a build selects. rustdoc
+/// and build-script runs never see it.
+fn mark_primary_packages(units: &mut [NixUnit]) {
+    let primary: HashSet<String> = units
+        .iter()
+        .filter(|u| u.is_root && u.is_local)
+        .map(|u| unit_package_name(u).to_string())
+        .collect();
+    for unit in units.iter_mut() {
+        let runs_rustc = !matches!(unit.kind, UnitKind::Doc | UnitKind::BuildScriptRun);
+        if runs_rustc && unit.is_local && primary.contains(unit_package_name(unit)) {
+            unit.cargo_envs
+                .push(("CARGO_PRIMARY_PACKAGE".into(), "1".into()));
+        }
+    }
+}
+
 /// Narrow a scope-wide unit graph to the packages the caller asked for.
 ///
 /// `units` is the full graph cargo resolved over the declared scope, with
@@ -2243,6 +2261,7 @@ pub fn run_plan_nix(
     if let Some(scope) = resolution {
         nix_units = narrow_to_requested_roots(nix_units, packages, exclude, scope)?;
     }
+    mark_primary_packages(&mut nix_units);
     if let Some(profile) = pipeline_profile {
         let split = pipeline::split_units(&mut nix_units, profile);
         info!("Pipelined compilation: split {split} libraries");
@@ -3755,6 +3774,34 @@ mod narrow_tests {
             key: "x86_64-pc-windows-msvc".into(),
             spec: ResolutionSpec::Workspace,
         }
+    }
+
+    fn primary(unit: &NixUnit) -> bool {
+        unit.cargo_envs
+            .iter()
+            .any(|(k, v)| k == "CARGO_PRIMARY_PACKAGE" && v == "1")
+    }
+
+    /// Cargo sets `CARGO_PRIMARY_PACKAGE` for rustc on every unit of a
+    /// selected package, including its tests and build script, and for no
+    /// rustdoc, build-script run or dependency.
+    #[test]
+    fn primary_package_marks_rustc_units_of_root_packages() {
+        let mut units = vec![
+            unit("app-bin", "app", UnitKind::Compile, true),
+            unit("app-test", "app", UnitKind::TestCompile, false),
+            unit("app-bs", "app", UnitKind::BuildScriptCompile, false),
+            unit("app-run", "app", UnitKind::BuildScriptRun, false),
+            unit("app-doc", "app", UnitKind::Doc, false),
+            unit("dep-lib", "dep", UnitKind::Compile, false),
+        ];
+        mark_primary_packages(&mut units);
+        let marked: Vec<&str> = units
+            .iter()
+            .filter(|u| primary(u))
+            .map(|u| u.key.as_str())
+            .collect();
+        assert_eq!(marked, ["app-bin", "app-test", "app-bs"]);
     }
 
     fn unit(key: &str, pkg: &str, kind: UnitKind, is_root: bool) -> NixUnit {
