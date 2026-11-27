@@ -426,8 +426,10 @@ Build scripts are split into two derivations, corresponding to the
    build-script environment variables: `OUT_DIR`, `CARGO_MANIFEST_DIR`,
    `TARGET`, `HOST`, `CARGO_CFG_*`, `CARGO_FEATURE_*`, `CARGO_PKG_*`, and
    others. The script's stdout is captured to `$out/output` for downstream
-   derivations to parse. `PATH` includes `cc` and `coreutils`, and for a
-   build script that can reach pkg-config also `pkg-config`, with
+   derivations to parse. `PATH` includes `cc`, `coreutils`, the
+   directories of `rustc` and `rustdoc`, which the script sees by their bare
+   names as under Cargo, and the tools of `nativeBuildInputs`. A build
+   script that can reach pkg-config also gets `pkg-config`, with
    `PKG_CONFIG_PATH` set from the host environment.
 
 For crates with a `links` attribute, the corresponding environment variable
@@ -973,12 +975,18 @@ shared by the run's test binaries.
 
 #### `buildInputs`
 
-`buildInputs` reaches the per-crate derivations in two ways. A build script
-that can run pkg-config sees `PKG_CONFIG_PATH` over every input's `.pc` files.
+`buildInputs` reaches the per-crate derivations in two ways, together with
+everything each input propagates, as stdenv gathers it. A build script that
+can run pkg-config sees `PKG_CONFIG_PATH` over the `lib/pkgconfig` and
+`share/pkgconfig` directories of those packages.
 A unit that links a binary, test or shared library for the target searches
 the `lib` directory of every input through `-L native=`, so a crate that names
 its library only through `#[link(name = "…")]`, with no build script, still
 links. In a devshell, set `LIBRARY_PATH` to the same directories.
+
+`nativeBuildInputs` reaches every build-script run, together with what it
+propagates. The `bin` directory of each package is on the script's `PATH`,
+so a build script that runs `protoc` or `cmake` finds it as under Cargo.
 
 #### `env`
 

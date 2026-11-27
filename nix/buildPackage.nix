@@ -557,16 +557,13 @@ let
     pkgs.gnugrep
   ] ++ nativeBuildInputs);
 
-  # Resolve `.dev` (or other) outputs preferentially for inputs that
-  # ship `.pc` files in a separate output (the standard nixpkgs
-  # multi-output convention).  Falls back to the main output if there's
-  # no `.dev`.  Mirrors what stdenv's pkg-config setup hook does.
+  # Each input's `dev` output, or its main output when it has none, as
+  # stdenv picks it. The planner follows what these propagate, as stdenv
+  # does, and builds `PKG_CONFIG_PATH`, `LIBRARY_PATH` and the build
+  # scripts' `PATH` from the result.
   pickOutput = output: pkg: pkg.${output} or pkg;
-  pkgConfigPath = lib.makeSearchPath "lib/pkgconfig"
-    (map (pickOutput "dev") buildInputs);
-  cIncludePath = lib.makeSearchPath "include"
-    (map (pickOutput "dev") buildInputs);
-  libraryPath = lib.makeLibraryPath buildInputs;
+  buildInputPaths = toString (map (pickOutput "dev") buildInputs);
+  nativeBuildInputPaths = toString (map (pickOutput "dev") nativeBuildInputs);
 
   plannerName = "${finalPname}-${finalVersion}-${intent}-planner";
 
@@ -588,12 +585,8 @@ let
     args = [ "-c" ''
       set -euo pipefail
       export PATH=${binPath}
-      ${lib.optionalString (pkgConfigPath != "")
-        "export PKG_CONFIG_PATH=${pkgConfigPath}"}
-      ${lib.optionalString (cIncludePath != "")
-        "export C_INCLUDE_PATH=${cIncludePath}"}
-      ${lib.optionalString (libraryPath != "")
-        "export LIBRARY_PATH=${libraryPath}"}
+      export CARGO_SCHNEE_BUILD_INPUTS=${lib.escapeShellArg buildInputPaths}
+      export CARGO_SCHNEE_NATIVE_BUILD_INPUTS=${lib.escapeShellArg nativeBuildInputPaths}
       ${envExportLines}
 
       mkdir -p workspace

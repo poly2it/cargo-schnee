@@ -7,6 +7,7 @@
 //! 5. Prints the resulting root `.drv` content to stdout.
 
 mod aterm;
+mod build_inputs;
 mod daemon;
 mod derivation;
 mod derivation_format;
@@ -2458,7 +2459,30 @@ pub fn run_plan_nix(
     // point the linker at it, links against these. A directory outside the
     // store cannot reach the sandbox, so it is left out.
     let store_dir = store_paths::store_dir();
-    let library_path = std::env::var("LIBRARY_PATH").unwrap_or_default();
+    // `lib.buildPackage` names its inputs, which are gathered with what they
+    // propagate. A shell that stdenv set up exports the search paths itself.
+    let env_paths = |name: &str| -> Vec<PathBuf> {
+        std::env::var(name)
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(PathBuf::from)
+            .collect()
+    };
+    let build_inputs = build_inputs::BuildInputs::gather(
+        &env_paths("CARGO_SCHNEE_BUILD_INPUTS"),
+        &env_paths("CARGO_SCHNEE_NATIVE_BUILD_INPUTS"),
+    );
+    let join_paths = |env: String, extra: Vec<String>| -> String {
+        std::iter::once(env)
+            .chain(extra)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(":")
+    };
+    let library_path = join_paths(
+        std::env::var("LIBRARY_PATH").unwrap_or_default(),
+        build_inputs.library_dirs(),
+    );
     let native_lib_dirs: Vec<String> = win_sdk_lib_dirs
         .into_iter()
         .chain(
@@ -2478,17 +2502,21 @@ pub fn run_plan_nix(
     }
 
     // Collect system build environment for -sys build scripts.
-    let pkg_config_path_env = {
-        let for_target = std::env::var("PKG_CONFIG_PATH_FOR_TARGET").unwrap_or_default();
-        let base = std::env::var("PKG_CONFIG_PATH").unwrap_or_default();
-        if for_target.is_empty() {
-            base
-        } else if base.is_empty() {
-            for_target
-        } else {
-            format!("{}:{}", for_target, base)
-        }
-    };
+    let pkg_config_path_env = join_paths(
+        join_paths(
+            std::env::var("PKG_CONFIG_PATH_FOR_TARGET").unwrap_or_default(),
+            std::env::var("PKG_CONFIG_PATH").into_iter().collect(),
+        ),
+        build_inputs.pkg_config_dirs(),
+    );
+    // The tools of `nativeBuildInputs`, which a build script finds on
+    // `PATH` as it would under Cargo.
+    let tool_dirs = build_inputs.bin_dirs();
+    let tool_stores: Vec<String> = build_inputs
+        .native
+        .iter()
+        .filter_map(|p| store_root(&p.to_string_lossy()))
+        .collect();
     let pkg_config_bin = which_command_no_deref("pkg-config")
         .ok()
         .map(|p| p.to_string_lossy().to_string());
@@ -2526,7 +2554,7 @@ pub fn run_plan_nix(
         .unwrap_or_else(|_| "rustdoc".into());
     let cargo_store = cargo_bin.as_deref().and_then(store_root);
     let rustdoc_store = store_root(&rustdoc_bin);
-    for store in cargo_store.iter().chain(&rustdoc_store) {
+    for store in cargo_store.iter().chain(&rustdoc_store).chain(&tool_stores) {
         if !closure_store_paths.contains(store) {
             closure_store_paths.push(store.clone());
         }
@@ -2769,6 +2797,16 @@ pub fn run_plan_nix(
         nightly: rustc_is_nightly(&rustc_path)?,
         config_env,
         config_env_store,
+        tool_dirs,
+        tool_closure: {
+            let mut closure: Vec<String> = tool_stores
+                .iter()
+                .flat_map(|s| closure_cache.get(s).cloned().unwrap_or_default())
+                .collect();
+            closure.sort();
+            closure.dedup();
+            closure
+        },
         target_linker_closure: if target_linker.is_some() {
             target_cc_closure.clone()
         } else {

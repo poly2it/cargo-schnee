@@ -102,6 +102,41 @@
 
             formatting = treefmtEval.config.build.check self;
 
+            # A build script's pkg-config finds a module whose `.pc` file a
+            # build input propagates, under `share/pkgconfig`.
+            pkg-config-propagated =
+              let src = ./tests/fixtures/pkg-config-probe;
+              in self.lib.buildPackage {
+                inherit pkgs src;
+                cargoLock = src + "/Cargo.lock";
+                buildInputs = [ pkgs.libx11 ];
+                nativeBuildInputs = [ pkgs.pkg-config ];
+                env.PROBE_MODULES = "x11";
+                passthruEnv = [ "PROBE_MODULES" ];
+              };
+
+            # A build script's pkg-config finds a `.pc` file under
+            # `share/pkgconfig` of a build input.
+            pkg-config-share =
+              let src = ./tests/fixtures/pkg-config-probe;
+              in self.lib.buildPackage {
+                inherit pkgs src;
+                cargoLock = src + "/Cargo.lock";
+                buildInputs = [ pkgs.xorgproto ];
+                nativeBuildInputs = [ pkgs.pkg-config ];
+                env.PROBE_MODULES = "xproto";
+                passthruEnv = [ "PROBE_MODULES" ];
+              };
+
+            # A build script runs a tool listed only in `nativeBuildInputs`.
+            native-build-input-tool =
+              let src = ./tests/fixtures/native-tool;
+              in self.lib.buildPackage {
+                inherit pkgs src;
+                cargoLock = src + "/Cargo.lock";
+                nativeBuildInputs = [ pkgs.hello ];
+              };
+
             # Test binaries that share a target name all run.
             test-package-same-name =
               let

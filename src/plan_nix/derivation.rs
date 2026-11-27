@@ -216,6 +216,11 @@ pub(super) struct CargoContext {
     /// The store holding the project paths `config_env` names, which every
     /// unit takes as an input.
     pub(super) config_env_store: Option<String>,
+    /// The `bin` directories of `nativeBuildInputs` and what they
+    /// propagate, which Cargo's build scripts inherit on `PATH`.
+    pub(super) tool_dirs: Vec<String>,
+    /// The closure of the packages `tool_dirs` belong to.
+    pub(super) tool_closure: Vec<String>,
     /// `RUSTC_LINKER` for a build script whose `TARGET` is the cross target,
     /// set when `CARGO_TARGET_<TRIPLE>_LINKER` configures that linker.
     pub(super) target_linker: Option<String>,
@@ -591,6 +596,7 @@ pub(super) fn construct_derivation(
     input_srcs.extend(cargo_context.config_env_store.iter().cloned());
     if unit.kind == UnitKind::BuildScriptRun {
         input_srcs.extend(cargo_context.rustdoc_closure.iter().cloned());
+        input_srcs.extend(cargo_context.tool_closure.iter().cloned());
         if cargo_context.linker_for(unit).is_some() {
             input_srcs.extend(cargo_context.target_linker_closure.iter().cloned());
         }
@@ -1431,6 +1437,11 @@ fn build_run_script(
         && let Some(dir) = PathBuf::from(pkg_config).parent()
     {
         path_dirs.push(dir.to_string_lossy().to_string());
+    }
+    for dir in &tools.tool_dirs {
+        if !path_dirs.contains(dir) {
+            path_dirs.push(dir.clone());
+        }
     }
     script.push_str(&format!("export PATH={} && ", path_dirs.join(":")));
 
@@ -2712,6 +2723,8 @@ mod tests {
             nightly: false,
             config_env: vec![],
             config_env_store: None,
+            tool_dirs: vec![],
+            tool_closure: vec![],
             target_linker: Some("/nix/store/cross-cc/bin/aarch64-unknown-linux-gnu-gcc".into()),
             target_linker_closure: vec![],
         }
