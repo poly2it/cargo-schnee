@@ -784,29 +784,13 @@ pub(super) fn compute_cargo_envs(unit: &Unit) -> Vec<(String, String)> {
             unit.target.name().replace('-', "_"),
         ),
     ];
-    let authors = metadata.authors.join(":");
-    envs.push(("CARGO_PKG_AUTHORS".into(), authors));
-    if let Some(ref desc) = metadata.description {
-        envs.push(("CARGO_PKG_DESCRIPTION".into(), desc.clone()));
-    }
-    if let Some(ref homepage) = metadata.homepage {
-        envs.push(("CARGO_PKG_HOMEPAGE".into(), homepage.clone()));
-    }
-    if let Some(ref repository) = metadata.repository {
-        envs.push(("CARGO_PKG_REPOSITORY".into(), repository.clone()));
-    }
-    if let Some(ref license) = metadata.license {
-        envs.push(("CARGO_PKG_LICENSE".into(), license.clone()));
-    }
-    if let Some(ref license_file) = metadata.license_file {
-        envs.push(("CARGO_PKG_LICENSE_FILE".into(), license_file.clone()));
-    }
-    if let Some(ref rust_version) = metadata.rust_version {
-        envs.push(("CARGO_PKG_RUST_VERSION".into(), rust_version.to_string()));
-    }
-    if let Some(ref readme) = metadata.readme {
-        envs.push(("CARGO_PKG_README".into(), readme.clone()));
-    }
+    // Cargo sets every metadata variable, empty for a field the manifest
+    // leaves out, so a build script or `env!` may read any of them.
+    envs.extend(
+        metadata
+            .env_vars()
+            .map(|(key, value)| (key.to_string(), value.into_owned())),
+    );
     envs
 }
 

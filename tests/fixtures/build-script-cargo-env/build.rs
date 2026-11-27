@@ -15,6 +15,18 @@ fn version(var: &str) -> String {
 fn main() {
     let rustflags = env::var("CARGO_ENCODED_RUSTFLAGS").expect("CARGO_ENCODED_RUSTFLAGS");
     assert_eq!(rustflags, "");
+    // The manifest sets none of these fields, and Cargo still sets each one.
+    for empty in [
+        "CARGO_PKG_DESCRIPTION",
+        "CARGO_PKG_HOMEPAGE",
+        "CARGO_PKG_REPOSITORY",
+        "CARGO_PKG_LICENSE",
+        "CARGO_PKG_LICENSE_FILE",
+        "CARGO_PKG_RUST_VERSION",
+        "CARGO_PKG_README",
+    ] {
+        assert_eq!(env::var(empty).as_deref(), Ok(""), "{empty}");
+    }
     for unset in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTC_LINKER"] {
         assert!(env::var_os(unset).is_none(), "{unset} is set");
     }

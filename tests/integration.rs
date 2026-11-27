@@ -849,8 +849,9 @@ fn fixture_build_script_home() {
     );
 }
 
-/// A build script sees `CARGO_ENCODED_RUSTFLAGS`, and can run the `RUSTDOC`
-/// and `CARGO` Cargo names to it.
+/// A build script sees `CARGO_ENCODED_RUSTFLAGS` and every package metadata
+/// variable, and can run the `RUSTDOC` and `CARGO` Cargo names to it. The
+/// binary reads `CARGO_PKG_HOMEPAGE` with `env!`.
 #[test]
 #[ignore]
 fn fixture_build_script_cargo_env() {
@@ -868,7 +869,9 @@ fn fixture_build_script_cargo_env() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("build-script-cargo-env ok: rustdoc ") && stdout.contains(", cargo "),
+        stdout.contains("build-script-cargo-env ok: rustdoc ")
+            && stdout.contains(", cargo ")
+            && stdout.contains(r#"homepage """#),
         "Unexpected output: {stdout}"
     );
 }
