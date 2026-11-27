@@ -102,6 +102,30 @@
 
             formatting = treefmtEval.config.build.check self;
 
+            # Test binaries that share a target name all run.
+            test-package-same-name =
+              let
+                src = ./tests/fixtures/test-name-collision;
+                tests = self.lib.testPackage {
+                  inherit pkgs src;
+                  cargoLock = src + "/Cargo.lock";
+                  package = "dup";
+                  testRunnerSetup = pkgs.writeText "markers" ''
+                    mkdir -p "$SCHNEE_AUX_DIR"
+                    export TEST_MARKER_DIR="$SCHNEE_AUX_DIR"
+                  '';
+                };
+              in
+              pkgs.runCommand "test-package-same-name-check" { } ''
+                for marker in lib bin integration; do
+                  [ -e ${tests}/schnee-aux/$marker ] || {
+                    echo "the $marker tests did not run" >&2
+                    exit 1
+                  }
+                done
+                touch $out
+              '';
+
             # Every unit sees the variables upstream Cargo gives it.
             env-parity = import ./tests/env-parity.nix { inherit self pkgs; };
 

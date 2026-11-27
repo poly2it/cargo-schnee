@@ -407,6 +407,7 @@ pub(super) fn extract_units_from_bcx(
             &unit.pkg.name(),
             &unit.pkg.version().to_string(),
             unit.target.name(),
+            target_kind_name(&unit.target),
             &features,
             &crate_types,
             &profile.identity(),
@@ -477,6 +478,7 @@ pub(super) fn extract_units_from_bcx(
             links_dep_keys,
             is_root,
             target_name,
+            target_kind: target_kind_name(&unit.target).to_string(),
             for_host,
             compile_test,
             bin_exes,
@@ -605,10 +607,11 @@ fn compilation_identity(unit: &Unit, profile: &UnitProfile) -> String {
     let mut feats: Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
     feats.sort();
     format!(
-        "{}-{}-{}{}{}-{}-{:?}-{}-{}",
+        "{}-{}-{}:{}{}{}-{}-{:?}-{}-{}",
         unit.pkg.name(),
         unit.pkg.version(),
         unit.target.name(),
+        target_kind_name(&unit.target),
         mode_suffix,
         kind_suffix,
         unit.target.edition(),
@@ -616,6 +619,21 @@ fn compilation_identity(unit: &Unit, profile: &UnitProfile) -> String {
         feats.join(","),
         profile.identity(),
     )
+}
+
+/// The kind of `target` as one word, for identities and file names. Cargo
+/// hashes the kind into a unit's metadata, so a binary and an integration
+/// test of the same name compile apart.
+pub(super) fn target_kind_name(target: &cargo::core::manifest::Target) -> &'static str {
+    use cargo::core::manifest::TargetKind;
+    match target.kind() {
+        TargetKind::Lib(_) => "lib",
+        TargetKind::Bin => "bin",
+        TargetKind::Test => "test",
+        TargetKind::Bench => "bench",
+        TargetKind::ExampleLib(_) | TargetKind::ExampleBin => "example",
+        TargetKind::CustomBuild => "build-script",
+    }
 }
 
 /// Generate a deterministic unique key for a unit.
@@ -735,15 +753,17 @@ pub(super) fn compute_extra_filename(
     pkg_name: &str,
     pkg_version: &str,
     target_name: &str,
+    target_kind: &str,
     features: &[String],
     crate_types: &[String],
     profile_identity: &str,
 ) -> String {
     let input = format!(
-        "{}-{}-{}-{}-{}-{}",
+        "{}-{}-{}:{}-{}-{}-{}",
         pkg_name,
         pkg_version,
         target_name,
+        target_kind,
         features.join(","),
         crate_types.join(","),
         profile_identity,
@@ -1190,6 +1210,7 @@ fn unify_feature_variants(nix_units: &mut Vec<NixUnit>) {
             pkg_name,
             pkg_version,
             target_name_field,
+            &u.target_kind,
             &unified,
             &u.crate_types,
             &u.profile.identity(),
@@ -1212,10 +1233,11 @@ fn unify_feature_variants(nix_units: &mut Vec<NixUnit>) {
         let mut crate_types_sorted = u.crate_types.clone();
         crate_types_sorted.sort();
         let unified_identity = format!(
-            "{}-{}-{}{}{}{}-{}-{:?}-{}-{}",
+            "{}-{}-{}:{}{}{}{}-{}-{:?}-{}-{}",
             pkg_name,
             pkg_version,
             target_name_field,
+            u.target_kind,
             mode_suffix,
             test_suffix,
             kind_suffix,
@@ -1386,7 +1408,8 @@ mod tests {
     fn make_unit(name: &str, version: &str, features: &[&str], deps: &[(&str, &str)]) -> NixUnit {
         let feats: Vec<String> = features.iter().map(|f| f.to_string()).collect();
         let crate_types = vec!["lib".to_string()];
-        let extra_filename = compute_extra_filename(name, version, name, &feats, &crate_types, "");
+        let extra_filename =
+            compute_extra_filename(name, version, name, "", &feats, &crate_types, "");
         let identity = format!(
             "{}-{}-{}-{}-{:?}-{}",
             name,
@@ -1433,6 +1456,7 @@ mod tests {
             links_dep_keys: Vec::new(),
             is_root: false,
             target_name: name.replace('-', "_"),
+            target_kind: String::new(),
             for_host: false,
             compile_test: false,
             bin_exes: Vec::new(),
@@ -1675,11 +1699,20 @@ mod tests {
 
     #[test]
     fn extra_filename_differs_with_features() {
-        let a = compute_extra_filename("foo", "1.0.0", "foo", &["a".into()], &["lib".into()], "");
+        let a = compute_extra_filename(
+            "foo",
+            "1.0.0",
+            "foo",
+            "",
+            &["a".into()],
+            &["lib".into()],
+            "",
+        );
         let b = compute_extra_filename(
             "foo",
             "1.0.0",
             "foo",
+            "",
             &["a".into(), "b".into()],
             &["lib".into()],
             "",
@@ -1690,17 +1723,36 @@ mod tests {
         );
     }
 
+    /// A binary and an integration test of the same name compile apart, as
+    /// Cargo's metadata hash keeps them.
+    #[test]
+    fn extra_filename_differs_with_target_kind() {
+        let types = ["bin".to_string()];
+        let bin = compute_extra_filename("dup", "0.1.0", "dup", "bin", &[], &types, "");
+        let test = compute_extra_filename("dup", "0.1.0", "dup", "test", &[], &types, "");
+        assert_ne!(bin, test);
+    }
+
     /// A consumer can reach the build-override and the main variant of one
     /// crate through `-L dependency=`, so they need distinct filenames.
     #[test]
     fn extra_filename_differs_with_profile() {
         let feats = ["x".to_string()];
         let types = ["lib".to_string()];
-        let a = compute_extra_filename("foo", "1.0.0", "foo", &feats, &types, "|0|false|release");
+        let a = compute_extra_filename(
+            "foo",
+            "1.0.0",
+            "foo",
+            "",
+            &feats,
+            &types,
+            "|0|false|release",
+        );
         let b = compute_extra_filename(
             "foo",
             "1.0.0",
             "foo",
+            "",
             &feats,
             &types,
             "-C opt-level=3|3|false|release",
@@ -1710,8 +1762,24 @@ mod tests {
 
     #[test]
     fn extra_filename_deterministic() {
-        let a = compute_extra_filename("foo", "1.0.0", "foo", &["x".into()], &["lib".into()], "");
-        let b = compute_extra_filename("foo", "1.0.0", "foo", &["x".into()], &["lib".into()], "");
+        let a = compute_extra_filename(
+            "foo",
+            "1.0.0",
+            "foo",
+            "",
+            &["x".into()],
+            &["lib".into()],
+            "",
+        );
+        let b = compute_extra_filename(
+            "foo",
+            "1.0.0",
+            "foo",
+            "",
+            &["x".into()],
+            &["lib".into()],
+            "",
+        );
         assert_eq!(a, b);
     }
 

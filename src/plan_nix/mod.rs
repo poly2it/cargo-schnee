@@ -351,6 +351,11 @@ pub struct NixUnit {
     /// Binary target name from cargo (e.g. "just", "bin-a")
     #[serde(default)]
     pub(crate) target_name: String,
+    /// The kind of target, from [`unit_graph::target_kind_name`]. Two
+    /// targets of a package may share a name, such as a binary and an
+    /// integration test, so the kind keeps their units apart.
+    #[serde(default)]
+    pub(crate) target_kind: String,
     /// Whether this unit compiles for the host (build scripts, proc-macros)
     /// vs the target. For native builds host == target so this is irrelevant.
     #[serde(default)]
@@ -1585,6 +1590,7 @@ mod slice_tests {
             links_dep_keys: vec![],
             is_root: false,
             target_name: String::new(),
+            target_kind: String::new(),
             for_host: false,
             compile_test: false,
             bin_exes: Vec::new(),
@@ -1882,6 +1888,7 @@ mod unit_setup_tests {
             links_dep_keys: vec![],
             is_root: false,
             target_name: String::new(),
+            target_kind: String::new(),
             for_host: false,
             compile_test: false,
             bin_exes: Vec::new(),
@@ -3829,6 +3836,7 @@ mod narrow_tests {
             links_dep_keys: vec![],
             is_root,
             target_name: pkg.to_string(),
+            target_kind: String::new(),
             for_host: false,
             compile_test: false,
             bin_exes: Vec::new(),

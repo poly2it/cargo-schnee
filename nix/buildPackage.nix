@@ -706,13 +706,6 @@ let
         install -m"$mode" "$f" "$out/bin/''${TARGET_NAME}.''${ext}"
       done
     '' else ''
-      # A test binary's environment and package directory, which
-      # `lib.testPackage` runs it with.
-      if [ -f "$ROOT/schnee-test-env" ]; then
-        mkdir -p "$out/share/schnee-test"
-        install -m644 "$ROOT/schnee-test-env" "$out/share/schnee-test/''${TARGET_NAME}.env"
-        install -m644 "$ROOT/schnee-test-package-dir" "$out/share/schnee-test/''${TARGET_NAME}.dir"
-      fi
       for f in "$ROOT"/*; do
         [ -f "$f" ] || continue
         name="$(basename "$f")"
@@ -729,7 +722,22 @@ let
             ;;
           *)
             if [ -x "$f" ]; then
-              install -m755 "$f" "$out/bin/''${TARGET_NAME}"
+              ${if intent == "test" then ''
+                # A library, a binary and an integration test may share a
+                # target name, so a test binary keeps its own hashed name,
+                # as under `cargo test`.
+                bin="$name"
+              '' else ''
+                bin="$TARGET_NAME"
+              ''}
+              install -m755 "$f" "$out/bin/$bin"
+              # A test binary's environment and package directory, which
+              # `lib.testPackage` runs it with.
+              if [ -f "$ROOT/schnee-test-env" ]; then
+                mkdir -p "$out/share/schnee-test"
+                install -m644 "$ROOT/schnee-test-env" "$out/share/schnee-test/$bin.env"
+                install -m644 "$ROOT/schnee-test-package-dir" "$out/share/schnee-test/$bin.dir"
+              fi
             fi
             ;;
         esac
