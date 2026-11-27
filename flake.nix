@@ -128,6 +128,20 @@
                 passthruEnv = [ "PROBE_MODULES" ];
               };
 
+            # `cxx-build` finds a writable target directory above `OUT_DIR`.
+            cxx-bridge =
+              let
+                src = ./tests/fixtures/cxx-bridge;
+                built = self.lib.buildPackage {
+                  inherit pkgs src;
+                  cargoLock = src + "/Cargo.lock";
+                };
+              in
+              pkgs.runCommand "cxx-bridge-check" { } ''
+                [ "$(${built}/bin/cxx-bridge)" = 42 ]
+                touch $out
+              '';
+
             # A build script runs a tool listed only in `nativeBuildInputs`.
             native-build-input-tool =
               let src = ./tests/fixtures/native-tool;

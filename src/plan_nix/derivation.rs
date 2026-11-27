@@ -1358,7 +1358,7 @@ fn output_rewrite(nightly: bool) -> String {
         r#"printf 'error: Cannot set `RUSTC_BOOTSTRAP=%s` from the build script of `%s`.\nnote: Crates cannot set `RUSTC_BOOTSTRAP` themselves, as doing so would subvert the stability guarantees of Rust for your project.\n' "${_line#*RUSTC_BOOTSTRAP=}" "$CARGO_PKG_NAME" >&2; exit 1"#
     };
     format!(
-        r#" && _bs_err= && _tmp=$out/output.tmp && while IFS= read -r _line; do case "$_line" in cargo:rustc-env=RUSTC_BOOTSTRAP=*|cargo::rustc-env=RUSTC_BOOTSTRAP=*) {bootstrap} ;; cargo::error=*) printf 'error: %s\n' "${{_line#cargo::error=}}" >&2; _bs_err=1 ;; esac;{OUTPUT_REWRITE} && [ -z "$_bs_err" ]"#
+        r#" && for _e in "$out"/* "$out"/.[!.]*; do [ -e "$_e" ] || [ -L "$_e" ] || continue; case "${{_e##*/}}" in out_dir|output|schnee-aux) ;; *) rm -rf -- "$_e" ;; esac; done && _bs_err= && _tmp=$out/output.tmp && while IFS= read -r _line; do case "$_line" in cargo:rustc-env=RUSTC_BOOTSTRAP=*|cargo::rustc-env=RUSTC_BOOTSTRAP=*) {bootstrap} ;; cargo::error=*) printf 'error: %s\n' "${{_line#cargo::error=}}" >&2; _bs_err=1 ;; esac;{OUTPUT_REWRITE} && [ -z "$_bs_err" ]"#
     )
 }
 
@@ -1674,6 +1674,13 @@ fn build_run_script(
     // CARGO_MANIFEST_DIR — is in place, so scripts see the same
     // environment the build script binary is about to run under.
     script.push_str(&setup_source_fragment(setup_scripts));
+    // Cargo's `target` directory holds `CACHEDIR.TAG`, and crates such as
+    // `cxx-build` look for it above `OUT_DIR` to find a writable target
+    // directory. `$out` is that directory here, and `output_rewrite`
+    // removes what the script leaves in it.
+    script.push_str(
+        r#"printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > $out/CACHEDIR.TAG && "#,
+    );
     script.push_str(&format!(
         "cd $_bs_workdir && LD_PRELOAD=$TMPDIR/_wdirs.so {}/{} > $out/output",
         bs_placeholder, bs_binary,
@@ -1861,6 +1868,35 @@ mod tests {
             .unwrap();
         let output = std::fs::read_to_string(dir.join("output")).unwrap_or_default();
         (run, output)
+    }
+
+    /// What a build script leaves in its target directory, which is `$out`,
+    /// is removed, so no output refers to it.
+    #[test]
+    fn output_rewrite_removes_what_the_script_left_in_its_target_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("output"), "cargo:rustc-cfg=kept\n").unwrap();
+        std::fs::write(dir.join("CACHEDIR.TAG"), "Signature: x\n").unwrap();
+        for sub in ["out_dir", "schnee-aux", "cxxbridge/rust"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::os::unix::fs::symlink("/nonexistent", dir.join(".dangling")).unwrap();
+        let run = Command::new("bash")
+            .arg("-c")
+            .arg(format!("true{}", output_rewrite(false)))
+            .env("out", dir)
+            .env("_bs_workdir", "/work")
+            .env("_orig_manifest_dir", "/nix/store/src")
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        let mut left: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["out_dir", "output", "schnee-aux"]);
     }
 
     /// Cargo fails a build script's run on `cargo::error=`, after printing
@@ -2604,7 +2640,8 @@ mod tests {
         )
         .unwrap();
         assert!(!script.contains("SCHNEE_AUX_DIR"));
-        assert!(script.contains("_wdirs.c -ldl && cd $_bs_workdir"));
+        assert!(script.contains("_wdirs.c -ldl && printf 'Signature: "));
+        assert!(script.contains("> $out/CACHEDIR.TAG && cd $_bs_workdir"));
     }
 
     /// Cargo hands a build script its job count. A derivation path must not
