@@ -52,6 +52,7 @@ use tracing::info;
 // Build configuration
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 pub struct TargetConfig {
     pub host_triple: String,
     pub target_triple: String,
@@ -77,6 +78,48 @@ impl TargetConfig {
             host_triple: format!("{}-unknown-linux-gnu", host_arch),
             target_triple: target_triple.to_string(),
             nix_system: format!("{}-linux", host_arch),
+        }
+    }
+
+    /// The target an invocation builds for: `explicit` when given, and
+    /// otherwise what Cargo's configuration in `project_dir` selects through
+    /// `[build] target` or `CARGO_BUILD_TARGET`.
+    ///
+    /// The configuration is read as the planner reads it, from
+    /// `project_dir` upwards and with an empty Cargo home, because the
+    /// planner's own `GlobalContext` decides the units' cfg from it.
+    pub fn resolve(explicit: Option<&str>, project_dir: &Path) -> Result<Self> {
+        Self::resolve_in_env(explicit, project_dir, std::env::vars().collect())
+    }
+
+    /// [`TargetConfig::resolve`] with `env` in place of the process
+    /// environment.
+    fn resolve_in_env(
+        explicit: Option<&str>,
+        project_dir: &Path,
+        env: HashMap<String, String>,
+    ) -> Result<Self> {
+        if let Some(triple) = explicit {
+            return Ok(Self::with_target(triple));
+        }
+        let home = tempfile::tempdir()?;
+        let mut gctx = GlobalContext::new(
+            cargo::core::Shell::new(),
+            project_dir.to_path_buf(),
+            home.path().to_path_buf(),
+        );
+        gctx.set_env(env);
+        let kinds = cargo::core::compiler::CompileKind::from_requested_targets(&gctx, &[])?;
+        match kinds.as_slice() {
+            [cargo::core::compiler::CompileKind::Host] => Ok(Self::native()),
+            [cargo::core::compiler::CompileKind::Target(t)] => {
+                Ok(Self::with_target(t.short_name()))
+            }
+            _ => anyhow::bail!(
+                "cargo-schnee builds for one target, but the Cargo configuration in {} selects {}",
+                project_dir.display(),
+                kinds.len()
+            ),
         }
     }
 
@@ -3168,6 +3211,56 @@ fn aggregator_drv_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn resolve_in(config: Option<&str>, explicit: Option<&str>) -> Result<TargetConfig> {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(config) = config {
+            std::fs::create_dir(dir.path().join(".cargo")).unwrap();
+            std::fs::write(dir.path().join(".cargo/config.toml"), config).unwrap();
+        }
+        // nixpkgs' build environment sets `CARGO_BUILD_TARGET`, which
+        // Cargo prefers over the configuration under test.
+        TargetConfig::resolve_in_env(explicit, dir.path(), HashMap::new())
+    }
+
+    /// A target set by `[build] target` is the target, as in Cargo.
+    #[test]
+    fn resolve_target_reads_build_target_from_config() {
+        let target = resolve_in(
+            Some("[build]\ntarget = \"aarch64-unknown-linux-gnu\"\n"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(target.target_triple, "aarch64-unknown-linux-gnu");
+        assert!(target.is_cross());
+    }
+
+    #[test]
+    fn resolve_target_prefers_explicit_target() {
+        let target = resolve_in(
+            Some("[build]\ntarget = \"aarch64-unknown-linux-gnu\"\n"),
+            Some("riscv64gc-unknown-linux-gnu"),
+        )
+        .unwrap();
+        assert_eq!(target.target_triple, "riscv64gc-unknown-linux-gnu");
+    }
+
+    #[test]
+    fn resolve_target_without_config_is_native() {
+        assert!(!resolve_in(None, None).unwrap().is_cross());
+    }
+
+    /// cargo-schnee plans one target, so a list of several is refused
+    /// rather than reduced to one.
+    #[test]
+    fn resolve_target_refuses_several_targets() {
+        let err = resolve_in(
+            Some("[build]\ntarget = [\"aarch64-unknown-linux-gnu\", \"riscv64gc-unknown-linux-gnu\"]\n"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("one target"), "{err}");
+    }
 
     #[test]
     fn aggregator_drv_is_built_locally_and_substitutable() {

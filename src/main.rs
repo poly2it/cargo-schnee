@@ -2400,10 +2400,7 @@ fn run_build_pipeline(
 
     let profile = profile_name(release, profile_opt);
 
-    let target_config = match target {
-        Some(t) => plan_nix::TargetConfig::with_target(t),
-        None => plan_nix::TargetConfig::native(),
-    };
+    let target_config = plan_nix::TargetConfig::resolve(target.as_deref(), project_dir)?;
 
     let vendor_start = Instant::now();
     let lockfile_path = find_lockfile(project_dir)?;
@@ -3574,10 +3571,7 @@ fn main() -> Result<()> {
 
             let profile_cfg = profile_name(release, profile);
 
-            let target_config = match target {
-                Some(t) => plan_nix::TargetConfig::with_target(t),
-                None => plan_nix::TargetConfig::native(),
-            };
+            let target_config = plan_nix::TargetConfig::resolve(target.as_deref(), project_dir)?;
 
             let vendor_store = match vendor_dir {
                 Some(dir) => {
@@ -3837,10 +3831,7 @@ fn main() -> Result<()> {
 
             // Profile / target resolution mirrors `run_build_pipeline`.
             let profile_cfg = profile_name(release, profile);
-            let target_config = match target {
-                Some(t) => plan_nix::TargetConfig::with_target(t),
-                None => plan_nix::TargetConfig::native(),
-            };
+            let target_config = plan_nix::TargetConfig::resolve(target.as_deref(), project_dir)?;
 
             // Cache-key composition mirrors `run_build_pipeline` so the
             // env-var hand-off in the build path matches this exactly.
