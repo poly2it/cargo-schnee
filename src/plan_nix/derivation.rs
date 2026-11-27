@@ -1413,6 +1413,20 @@ fn build_run_script(
     // Set PATH so build scripts can find cc, ar, coreutils (tr, etc.), pkg-config
     let coreutils_bin = format!("{}/bin", coreutils_store);
     let mut path_dirs = vec![cc_bin_dir.to_string(), coreutils_bin];
+    // Cargo names rustc and rustdoc by their bare names unless the user
+    // configures a path, so a build script that writes them into its crate
+    // puts no store path there. They resolve through `PATH`.
+    for tool in [rustc_path, tools.rustdoc.as_str()] {
+        if let Some(dir) = Path::new(tool)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+        {
+            let dir = dir.to_string_lossy().into_owned();
+            if !path_dirs.contains(&dir) {
+                path_dirs.push(dir);
+            }
+        }
+    }
     if let Some(pkg_config) = pkg_config_bin
         && let Some(dir) = PathBuf::from(pkg_config).parent()
     {
@@ -1466,7 +1480,7 @@ fn build_run_script(
         &target.target_triple
     };
     script.push_str("export OUT_DIR=$out/out_dir && ");
-    script.push_str(&format!("export RUSTC={} && ", shell_quote(rustc_path)));
+    script.push_str("export RUSTC=rustc && ");
     // cargo-schnee runs rustc without a wrapper, so `RUSTC_WRAPPER` and
     // `RUSTC_WORKSPACE_WRAPPER` stay unset, as Cargo leaves them when none
     // is configured.
@@ -1474,10 +1488,7 @@ fn build_run_script(
         "export CARGO_ENCODED_RUSTFLAGS={} && ",
         shell_quote(&unit.profile.rustflags.join("\x1f"))
     ));
-    script.push_str(&format!(
-        "export RUSTDOC={} && ",
-        shell_quote(&tools.rustdoc)
-    ));
+    script.push_str("export RUSTDOC=rustdoc && ");
     if let Some(cargo) = &tools.cargo {
         script.push_str(&format!("export CARGO={} && ", shell_quote(cargo)));
     }
@@ -2713,7 +2724,8 @@ mod tests {
         let script = run_script_with_tools(false, &test_tools());
         for export in [
             "export CARGO_ENCODED_RUSTFLAGS='' && ",
-            "export RUSTDOC=/nix/store/rustdoc-bin/bin/rustdoc && ",
+            "export RUSTDOC=rustdoc && ",
+            "export RUSTC=rustc && ",
             "export CARGO=/nix/store/cargo-bin/bin/cargo && ",
             "export RUSTC_LINKER=/nix/store/cross-cc/bin/aarch64-unknown-linux-gnu-gcc && ",
             "export CARGO_CFG_FEATURE='' && ",

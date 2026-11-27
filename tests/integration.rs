@@ -913,6 +913,25 @@ fn fixture_config_env() {
     );
 }
 
+/// A build script that writes `RUSTC` and `RUSTDOC` into the crate, as
+/// the `built` crate does, puts no store path into the binary, because
+/// Cargo names the tools by their bare names.
+#[test]
+#[ignore]
+fn fixture_build_script_bakes_tools() {
+    let fixture_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-script-bakes-tools");
+    clean_target(&fixture_dir);
+    run_schnee_build(&fixture_dir.join("Cargo.toml"));
+    let output = Command::new(fixture_dir.join("target/debug/build-script-bakes-tools"))
+        .output()
+        .expect("Failed to run built binary");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "rustc rustdoc"
+    );
+}
+
 /// Build script that copies directory trees from CARGO_MANIFEST_DIR (Nix store)
 /// preserving source permissions. Directories in the Nix store have 555 perms,
 /// so the copy creates read-only destination dirs. Writing into them must still
