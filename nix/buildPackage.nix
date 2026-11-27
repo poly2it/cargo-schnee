@@ -50,9 +50,9 @@
   # a fixed-output derivation, which the daemon runs in parallel and a binary
   # cache can serve.  Only used with `cargoLock`.
   outputHashes ? {},
-  # Fetch modes keyed by git URL, each `"shallow"` or `"all-refs"`, for a
-  # repository whose host the default rule in `vendorCargoLock.nix`
-  # classifies wrongly.  Only used with `cargoLock`.
+  # Fetch modes keyed by git URL, each `"shallow"` or `"all-refs"`.  A git
+  # dependency is fetched shallowly unless its URL maps to `"all-refs"`.
+  # Only used with `cargoLock`.
   gitFetchModes ? {},
   pname ? null,
   version ? null,

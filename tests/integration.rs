@@ -2190,9 +2190,8 @@ fn build_package_git_dependency_reads_its_repository() {
     assert_eq!(greeting.trim(), "hello from the repository root");
 }
 
-/// `gitFetchModes` fetches a git dependency on a commit that no ref of its
-/// repository advertises with a shallow fetch, and the vendor directory does
-/// not depend on the mode.
+/// A git dependency on a commit that no ref of its repository advertises is
+/// fetched shallowly, and the vendor directory does not depend on the mode.
 #[test]
 #[ignore]
 fn build_package_git_dependency_fetches_commit_shallowly() {
@@ -2281,18 +2280,6 @@ fn build_package_git_dependency_fetches_commit_shallowly() {
         )
     };
 
-    let default_mode = eval(
-        format!(
-            "({}).gitFetchModes.\"{url}\"",
-            call("vendorCargoLock", None)
-        ),
-        &fixture.join("cache-default"),
-    );
-    assert_eq!(
-        default_mode, "all-refs",
-        "a file:// host is not known to serve any commit"
-    );
-
     let shallow_cache = fixture.join("cache-shallow");
     let out = run_in(
         &fixture,
@@ -2303,7 +2290,7 @@ fn build_package_git_dependency_fetches_commit_shallowly() {
             "--no-link",
             "--print-out-paths",
             "--expr",
-            &call("buildPackage", Some("shallow")),
+            &call("buildPackage", None),
         ],
         &[("XDG_CACHE_HOME", &shallow_cache)],
     );

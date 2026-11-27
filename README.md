@@ -157,20 +157,29 @@ the daemon can only fetch a fixed-output derivation whose hash is known
 before the build starts. The evaluator fetches one repository at a time into
 `~/.cache/nix/gitv3`, and the daemon does not report that work.
 
-A fetch is shallow when the repository's host serves a commit that no ref
-advertises, which holds for github.com, gitlab.com, codeberg.org and
-gitea.com. Any other host is fetched with `allRefs`, which downloads every
-ref and its history. A plain git server refuses to send an unadvertised
-commit unless `uploadpack.allowReachableSHA1InWant` is set, see
-[NixOS/nix#11012](https://github.com/NixOS/nix/issues/11012), and Nix cannot
-retry a failed fetch within one evaluation. `gitFetchModes` overrides the
-rule for a repository, keyed by its URL as `Cargo.lock` spells it:
+Each fetch is shallow and asks for the commit directly. A server that speaks
+Git protocol v2 sends any object it has, whether or not a ref advertises it.
+A server that falls back to protocol v0 refuses a commit that is not a ref's
+tip, unless `uploadpack.allowReachableSHA1InWant` is set, see
+[NixOS/nix#11012](https://github.com/NixOS/nix/issues/11012). A server falls
+back when it runs Git older than 2.18, when its web server does not pass the
+`Git-Protocol` header to `git http-backend` as `GIT_PROTOCOL`, or when it
+serves only the dumb HTTP protocol. The evaluation then fails with this error:
+
+```text
+error: Server does not allow request for unadvertised object <commit>
+```
+
+Nix cannot retry a failed fetch within one evaluation, so such a repository
+needs an `allRefs` fetch, which downloads every ref and its history.
+`gitFetchModes` selects it, keyed by the repository's URL as `Cargo.lock`
+spells it:
 
 ```nix
 cargo-schnee.lib.buildPackage {
   inherit pkgs src;
   cargoLock = ./Cargo.lock;
-  gitFetchModes."https://git.example.com/team/crate" = "shallow";
+  gitFetchModes."https://git.example.com/team/crate" = "all-refs";
 }
 ```
 

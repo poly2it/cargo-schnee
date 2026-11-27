@@ -15,8 +15,8 @@
   # fixed-output fetches. One hash covers every crate of its repository.
   outputHashes ? {},
   # Fetch modes keyed by git URL as `Cargo.lock` spells it, each `"shallow"`
-  # or `"all-refs"`, for a repository whose host `defaultFetchMode`
-  # classifies wrongly.
+  # or `"all-refs"`. A repository whose server refuses a shallow fetch of an
+  # unadvertised commit needs `"all-refs"`.
   gitFetchModes ? {},
 }:
 
@@ -74,18 +74,9 @@ let
   repoKey = p: let g = parseGit p.source; in "${g.url}#${g.rev}";
   repos = builtins.groupBy repoKey gitPackages;
 
-  # Hosts that serve a commit no ref advertises to `git fetch <sha>`, each
-  # checked with a cold shallow fetch of a branch tip's parent. Other servers
-  # refuse such a want unless `uploadpack.allowReachableSHA1InWant` is set,
-  # see NixOS/nix#11012, and a failed fetch cannot be retried because
-  # `tryEval` does not catch fetcher errors.
-  shallowHosts = [ "github.com" "gitlab.com" "codeberg.org" "gitea.com" ];
-  hostOf = url:
-    let m = builtins.match "[^:]+://([^@/]*@)?([^/:]+).*" url;
-    in if m == null then null else lib.toLower (builtins.elemAt m 1);
-  defaultFetchMode = url:
-    if builtins.elem (hostOf url) shallowHosts then "shallow" else "all-refs";
-  fetchMode = url: gitFetchModes.${url} or (defaultFetchMode url);
+  # A server that speaks Git protocol v2 sends any commit it has, so a
+  # shallow fetch by commit works unless the server falls back to v0.
+  fetchMode = url: gitFetchModes.${url} or "shallow";
 
   gitUrls = lib.unique (map (p: (parseGit p.source).url) gitPackages);
   unusedModes = lib.subtractLists gitUrls (builtins.attrNames gitFetchModes);
