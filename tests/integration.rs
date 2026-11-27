@@ -1849,14 +1849,19 @@ fn fixture_edit_with_external_dep_adds_only_its_slice() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("external-{nanos}"));
     std::fs::create_dir_all(&root).unwrap();
     for name in ["external-path-dep", "external-dep-lib"] {
-        let status = Command::new("cp")
-            .arg("-r")
+        // `fixture_external_path_dep` cleans and rebuilds the fixture's
+        // `target` while this test runs, so the copy leaves it out.
+        let dest = root.join(name);
+        std::fs::create_dir_all(&dest).unwrap();
+        let status = Command::new("bash")
+            .arg("-c")
+            .arg(r#"tar -C "$1" --exclude=./target -cf - . | tar -C "$2" -xf -"#)
+            .arg("copy")
             .arg(fixtures.join(name))
-            .arg(root.join(name))
+            .arg(&dest)
             .status()
-            .expect("Failed to run cp");
+            .expect("Failed to run tar");
         assert!(status.success());
-        let _ = std::fs::remove_dir_all(root.join(name).join("target"));
         let status = Command::new("git")
             .args(["init", "--quiet"])
             .arg(root.join(name))
