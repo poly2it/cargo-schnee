@@ -1,0 +1,13 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sys = { path = "../sys" }
+dump = { path = "../dump" }
+
+bare = { path = "../bare" }
+
+[build-dependencies]
+dump = { path = "../dump" }

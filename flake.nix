@@ -102,6 +102,9 @@
 
             formatting = treefmtEval.config.build.check self;
 
+            # Every unit sees the variables upstream Cargo gives it.
+            env-parity = import ./tests/env-parity.nix { inherit self pkgs; };
+
             # A test runs in its package's directory with the variables
             # `cargo test` gives it, and with a writable
             # `CARGO_TARGET_TMPDIR`.

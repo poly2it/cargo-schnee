@@ -710,8 +710,8 @@ let
       # `lib.testPackage` runs it with.
       if [ -f "$ROOT/schnee-test-env" ]; then
         mkdir -p "$out/share/schnee-test"
-        cp "$ROOT/schnee-test-env" "$out/share/schnee-test/''${TARGET_NAME}.env"
-        cp "$ROOT/schnee-test-package-dir" "$out/share/schnee-test/''${TARGET_NAME}.dir"
+        install -m644 "$ROOT/schnee-test-env" "$out/share/schnee-test/''${TARGET_NAME}.env"
+        install -m644 "$ROOT/schnee-test-package-dir" "$out/share/schnee-test/''${TARGET_NAME}.dir"
       fi
       for f in "$ROOT"/*; do
         [ -f "$f" ] || continue

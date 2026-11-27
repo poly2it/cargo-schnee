@@ -1,0 +1,21 @@
+[package]
+name = "sys"
+version = "0.2.3-beta.1"
+edition = "2021"
+links = "audit"
+authors = ["A <a@example.com>", "B <b@example.com>"]
+description = "desc"
+homepage = "https://example.com"
+repository = "https://example.com/repo"
+license = "MIT"
+license-file = "LICENSE"
+rust-version = "1.85"
+readme = "README.md"
+
+[features]
+default = ["multi-word"]
+multi-word = []
+unused = []
+
+[dependencies]
+dump = { path = "../dump" }
