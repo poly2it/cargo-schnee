@@ -108,7 +108,17 @@ impl TargetConfig {
         match kinds.as_slice() {
             [cargo::core::compiler::CompileKind::Host] => Ok(Self::native()),
             [cargo::core::compiler::CompileKind::Target(t)] => {
-                Ok(Self::with_target(t.short_name()))
+                let target = Self::with_target(t.short_name());
+                // `lib.buildPackage` installs a Windows binary by its
+                // `target` argument, which Nix reads before the planner runs.
+                anyhow::ensure!(
+                    !target.is_windows(),
+                    "the Cargo configuration in {} selects the Windows target {}; pass it \
+                     explicitly, as `target` to lib.buildPackage or `--target`",
+                    project_dir.display(),
+                    target.target_triple,
+                );
+                Ok(target)
             }
             _ => anyhow::bail!(
                 "cargo-schnee builds for one target, but the Cargo configuration in {} selects {}",
@@ -3368,6 +3378,22 @@ mod tests {
         .unwrap();
         assert_eq!(target.target_triple, "aarch64-unknown-linux-gnu");
         assert!(target.is_cross());
+    }
+
+    /// The install step decides Windows handling from the explicit target,
+    /// so a Windows target the configuration alone selects is refused.
+    #[test]
+    fn resolve_target_refuses_windows_target_from_config() {
+        let err =
+            resolve_in(Some("[build]\ntarget = \"x86_64-pc-windows-msvc\"\n"), None).unwrap_err();
+        assert!(err.to_string().contains("x86_64-pc-windows-msvc"), "{err}");
+        assert!(
+            resolve_in(
+                Some("[build]\ntarget = \"x86_64-pc-windows-msvc\"\n"),
+                Some("x86_64-pc-windows-msvc"),
+            )
+            .is_ok()
+        );
     }
 
     #[test]
