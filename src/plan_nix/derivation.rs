@@ -280,7 +280,7 @@ fn test_runtime_env_fragment(
             .to_string()
     });
     format!(
-        r#"for _n in {names} $_rt_names; do if _v=$({printenv} "$_n"); then printf '%s=%s\0' "$_n" "$_v"; fi; done > $out/schnee-test-env && printf '%s' {dir} > $out/schnee-test-package-dir && "#,
+        r#"{{ for _n in {names} $_rt_names; do if _v=$({printenv} "$_n"); then printf '%s=%s\0' "$_n" "$_v"; fi; done; [ ${{#_bs_env[@]}} -eq 0 ] || printf '%s\0' "${{_bs_env[@]}}"; }} > $out/schnee-test-env && printf '%s' {dir} > $out/schnee-test-package-dir && "#,
         names = names
             .iter()
             .map(|n| shell_quote(n))
@@ -1050,7 +1050,9 @@ pub(super) fn build_compile_script(
     }
 
     // Initialize EXTRA_ARGS for build script directives
-    script.push_str(r#"EXTRA_ARGS="" && "#);
+    // A `cargo:rustc-env` name Bash cannot export reaches the compiler
+    // through `env` from `_bs_env`.
+    script.push_str(r#"EXTRA_ARGS="" && _bs_env=() && "#);
     if unit.kind == UnitKind::TestCompile {
         script.push_str(r#"_rt_names="" && "#);
     }
@@ -1072,7 +1074,7 @@ pub(super) fn build_compile_script(
         };
         // Read cargo: directives from own build script output
         script.push_str(&format!(
-            r#"export OUT_DIR={ph}/out_dir && if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-cfg=*) EXTRA_ARGS="$EXTRA_ARGS --cfg ${{line#cargo:rustc-cfg=}}" ;; cargo:rustc-env=*) kv="${{line#cargo:rustc-env=}}"; v="${{kv#*=}}"; export "${{kv%%=*}}=$v";{record} {env_remap};; {link_lib}cargo:rustc-link-search=*) EXTRA_ARGS="$EXTRA_ARGS -L ${{line#cargo:rustc-link-search=}}" ;; esac; done < {ph}/output; fi && "#,
+            r#"export OUT_DIR={ph}/out_dir && if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-cfg=*) EXTRA_ARGS="$EXTRA_ARGS --cfg ${{line#cargo:rustc-cfg=}}" ;; cargo:rustc-env=*) kv="${{line#cargo:rustc-env=}}"; v="${{kv#*=}}"; _n="${{kv%%=*}}"; case "$_n" in ""|[0-9]*|*[!A-Za-z0-9_]*) _bs_env+=("$kv") ;; *) export "$_n=$v" ;; esac;{record} {env_remap};; {link_lib}cargo:rustc-link-search=*) EXTRA_ARGS="$EXTRA_ARGS -L ${{line#cargo:rustc-link-search=}}" ;; esac; done < {ph}/output; fi && "#,
             ph = bs_placeholder,
             env_remap = super::references::rustc_env_remap(&super::store_paths::store_dir()),
         ));
@@ -1142,7 +1144,8 @@ pub(super) fn build_compile_script(
     // `--json=artifacts` from.  rustc's `stdout` goes around the pipe on
     // descriptor 3.
     script.push_str(&format!(
-        "{{ {} {} $EXTRA_ARGS 2>&1 1>&3 3>&- | {} $out/diagnostics >&2 3>&-; __rs=${{PIPESTATUS[0]}}; }} 3>&1; ",
+        "{{ {} \"${{_bs_env[@]}}\" {} {} $EXTRA_ARGS 2>&1 1>&3 3>&- | {} $out/diagnostics >&2 3>&-; __rs=${{PIPESTATUS[0]}}; }} 3>&1; ",
+        shell_quote(&format!("{coreutils_bin_dir}/env")),
         shell_quote(rustc_path),
         parts.join(" "),
         shell_quote(&format!("{}/tee", coreutils_bin_dir)),
@@ -1258,7 +1261,9 @@ fn build_doc_script(
     let mut script = String::new();
 
     // Initialize EXTRA_ARGS for build script directives
-    script.push_str(r#"EXTRA_ARGS="" && "#);
+    // A `cargo:rustc-env` name Bash cannot export reaches the compiler
+    // through `env` from `_bs_env`.
+    script.push_str(r#"EXTRA_ARGS="" && _bs_env=() && "#);
 
     // Let the stable-reporting toolchain accept the `-Z unstable-options`
     // gate that rustdoc requires for `--remap-path-prefix`.
@@ -1272,7 +1277,7 @@ fn build_doc_script(
     {
         let bs_placeholder = downstream_placeholder(bs_drv, "out")?;
         script.push_str(&format!(
-            r#"export OUT_DIR={ph}/out_dir && if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-cfg=*) EXTRA_ARGS="$EXTRA_ARGS --cfg ${{line#cargo:rustc-cfg=}}" ;; cargo:rustc-env=*) kv="${{line#cargo:rustc-env=}}"; v="${{kv#*=}}"; export "${{kv%%=*}}=$v"; {env_remap};; esac; done < {ph}/output; fi && "#,
+            r#"export OUT_DIR={ph}/out_dir && if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-cfg=*) EXTRA_ARGS="$EXTRA_ARGS --cfg ${{line#cargo:rustc-cfg=}}" ;; cargo:rustc-env=*) kv="${{line#cargo:rustc-env=}}"; v="${{kv#*=}}"; _n="${{kv%%=*}}"; case "$_n" in ""|[0-9]*|*[!A-Za-z0-9_]*) _bs_env+=("$kv") ;; *) export "$_n=$v" ;; esac; {env_remap};; esac; done < {ph}/output; fi && "#,
             ph = bs_placeholder,
             env_remap = super::references::rustc_env_remap(&super::store_paths::store_dir()),
         ));
@@ -1298,7 +1303,8 @@ fn build_doc_script(
     script.push_str(&format!("{} -p $out/doc && ", shell_quote(&mkdir_path)));
     script.push_str(&setup_source_fragment(setup_scripts));
     script.push_str(&format!(
-        "{} {}",
+        "{} \"${{_bs_env[@]}}\" {} {}",
+        shell_quote(&format!("{coreutils_bin_dir}/env")),
         shell_quote(rustdoc_path),
         parts.join(" "),
     ));
@@ -1335,11 +1341,10 @@ const MISSING_INPUT_REPORT: &str = concat!(
 /// becomes `cargo:KEY=VALUE`, and `cargo::error=` has no `cargo:` form, so it
 /// stays as written. The fragment uses pure bash because `sed` is not in the
 /// sandbox `PATH`.
-/// The fragment that normalises a build script's `$out/output` to the old
-/// `cargo:` syntax and maps the writable workdir back to the manifest dir.
 ///
-/// Cargo never passes a build script's `RUSTC_BOOTSTRAP` to rustc. A
-/// nightly Cargo warns and goes on, and any other Cargo fails the build.
+/// As in Cargo, a `cargo::error=` fails the run once the whole output is
+/// read, and a `RUSTC_BOOTSTRAP` never reaches rustc: a nightly Cargo warns
+/// and goes on, and any other Cargo fails the build.
 fn output_rewrite(nightly: bool) -> String {
     let bootstrap = if nightly {
         r#"printf 'warning: Cannot set `RUSTC_BOOTSTRAP=%s` from the build script of `%s`.\n' "${_line#*RUSTC_BOOTSTRAP=}" "$CARGO_PKG_NAME" >&2; continue"#
@@ -1347,7 +1352,7 @@ fn output_rewrite(nightly: bool) -> String {
         r#"printf 'error: Cannot set `RUSTC_BOOTSTRAP=%s` from the build script of `%s`.\nnote: Crates cannot set `RUSTC_BOOTSTRAP` themselves, as doing so would subvert the stability guarantees of Rust for your project.\n' "${_line#*RUSTC_BOOTSTRAP=}" "$CARGO_PKG_NAME" >&2; exit 1"#
     };
     format!(
-        r#" && _tmp=$out/output.tmp && while IFS= read -r _line; do case "$_line" in cargo:rustc-env=RUSTC_BOOTSTRAP=*|cargo::rustc-env=RUSTC_BOOTSTRAP=*) {bootstrap} ;; esac;{OUTPUT_REWRITE}"#
+        r#" && _bs_err= && _tmp=$out/output.tmp && while IFS= read -r _line; do case "$_line" in cargo:rustc-env=RUSTC_BOOTSTRAP=*|cargo::rustc-env=RUSTC_BOOTSTRAP=*) {bootstrap} ;; cargo::error=*) printf 'error: %s\n' "${{_line#cargo::error=}}" >&2; _bs_err=1 ;; esac;{OUTPUT_REWRITE} && [ -z "$_bs_err" ]"#
     )
 }
 
@@ -1836,6 +1841,30 @@ mod tests {
         (run, output)
     }
 
+    /// Cargo fails a build script's run on `cargo::error=`, after printing
+    /// every one of them.
+    #[test]
+    fn output_rewrite_fails_on_cargo_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(
+            dir.join("output"),
+            "cargo::error=first\ncargo:rustc-cfg=kept\ncargo::error=second\n",
+        )
+        .unwrap();
+        let run = Command::new("bash")
+            .arg("-c")
+            .arg(format!("true{}", output_rewrite(false)))
+            .env("out", dir)
+            .env("_bs_workdir", "/work")
+            .env("_orig_manifest_dir", "/nix/store/src")
+            .output()
+            .unwrap();
+        assert!(!run.status.success());
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(stderr.contains("error: first\nerror: second\n"), "{stderr}");
+    }
+
     /// A stable Cargo refuses a build script's `RUSTC_BOOTSTRAP`.
     #[test]
     fn output_rewrite_fails_on_rustc_bootstrap_for_stable() {
@@ -1873,7 +1902,6 @@ mod tests {
                 "cargo::rustc-cfg=probe_cfg\n",
                 "cargo::rustc-env=PROBE_ENV=a=b\n",
                 "cargo::metadata=root=/work/lib\n",
-                "cargo::error=broken\n",
                 "cargo:rustc-link-search=native=/work/lib\n",
                 "not a directive\n",
             ),
@@ -1895,7 +1923,6 @@ mod tests {
                 "cargo:rustc-cfg=probe_cfg\n",
                 "cargo:rustc-env=PROBE_ENV=a=b\n",
                 "cargo:root=/nix/store/src/lib\n",
-                "cargo::error=broken\n",
                 "cargo:rustc-link-search=native=/nix/store/src/lib\n",
                 "not a directive\n",
             )
@@ -2412,7 +2439,7 @@ mod tests {
         let script = check_script(&[]);
         assert!(!script.contains("SCHNEE_AUX_DIR"));
         assert!(script.contains(
-            "/nix/store/coreutils/bin/mkdir -p $out && { /nix/store/rustc-bin/bin/rustc"
+            "/nix/store/coreutils/bin/mkdir -p $out && { /nix/store/coreutils/bin/env \"${_bs_env[@]}\" /nix/store/rustc-bin/bin/rustc"
         ));
         // And the with-scripts variant differs only by the inserted
         // fragment: removing it restores the byte-identical script.

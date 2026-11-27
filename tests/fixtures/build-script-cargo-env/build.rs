@@ -43,4 +43,6 @@ fn main() {
     let rustdoc = version("RUSTDOC");
     let cargo = version("CARGO");
     println!("cargo:rustc-env=TOOL_VERSIONS={rustdoc}, {cargo}");
+    // Cargo passes a name Bash could not export on to rustc as well.
+    println!("cargo:rustc-env=SCHNEE-HYPHENATED=1");
 }
