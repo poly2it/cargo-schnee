@@ -152,26 +152,6 @@ impl SourceTree {
         }
     }
 
-    /// The part of the tree below `rel`, rooted at `rel`. Directories without
-    /// files stay, as in a copy of that directory.
-    pub(crate) fn subtree(&self, rel: &Path) -> SourceTree {
-        let strip = |p: &Path| p.strip_prefix(rel).ok().map(Path::to_path_buf);
-        SourceTree {
-            files: self
-                .files
-                .iter()
-                .filter_map(|(p, s)| strip(p).map(|r| (r, s.clone())))
-                .filter(|(r, _)| !r.as_os_str().is_empty())
-                .collect(),
-            dirs: self
-                .dirs
-                .iter()
-                .filter_map(|p| strip(p))
-                .filter(|r| !r.as_os_str().is_empty())
-                .collect(),
-        }
-    }
-
     /// The same tree with every file but the manifests emptied, see
     /// `nar::is_manifest`. Cargo plans the same unit graph from it, and it
     /// only changes when a manifest does or a file appears or disappears.
@@ -194,6 +174,22 @@ impl SourceTree {
                 .collect(),
             dirs: self.dirs.clone(),
         }
+    }
+
+    /// [`SourceTree::select`] of `keep`, plus every directory below `dir`
+    /// that `skip` does not name, empty ones included, as a copy of `dir`
+    /// holds them.
+    pub(crate) fn select_with_dirs_under(
+        &self,
+        keep: &HashSet<PathBuf>,
+        dir: &Path,
+        skip: impl Fn(&Path) -> bool,
+    ) -> SourceTree {
+        let mut tree = self.select(keep);
+        for d in self.dirs.iter().filter(|d| d.starts_with(dir) && !skip(d)) {
+            tree.add_parents(&d.join("_"));
+        }
+        tree
     }
 
     /// The files in `keep`, with only the directories on the way to them.
@@ -396,5 +392,35 @@ impl ProjectSource {
         );
         self.in_store.set(true);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A package's empty directories stay in its slice, and the root
+    /// package's slice leaves out the members' directories.
+    #[test]
+    fn select_with_dirs_under_keeps_a_package_s_empty_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["crates/foo/assets", "crates/bar/empty", "root-empty"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("crates/foo/Cargo.toml"), "").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        let tree = SourceTree::from_dir_excluding(root, &[]).unwrap();
+
+        let keep = HashSet::from([PathBuf::from("crates/foo/Cargo.toml")]);
+        let member = tree.select_with_dirs_under(&keep, Path::new("crates/foo"), |_| false);
+        assert!(member.contains(Path::new("crates/foo/assets")));
+        assert!(!member.contains(Path::new("crates/bar/empty")));
+
+        let keep = HashSet::from([PathBuf::from("Cargo.toml")]);
+        let package_root =
+            tree.select_with_dirs_under(&keep, Path::new(""), |d| d.starts_with("crates"));
+        assert!(package_root.contains(Path::new("root-empty")));
+        assert!(!package_root.contains(Path::new("crates/bar/empty")));
     }
 }

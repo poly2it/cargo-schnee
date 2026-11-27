@@ -932,6 +932,23 @@ fn fixture_build_script_bakes_tools() {
     );
 }
 
+/// A workspace member at `crates/foo` sees a `CARGO_MANIFEST_DIR` ending in
+/// `crates/foo`, in its build script and through `env!`, as under Cargo.
+#[test]
+#[ignore]
+fn fixture_member_keeps_its_workspace_path() {
+    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/member-path");
+    clean_target(&fixture_dir);
+    run_schnee_build(&fixture_dir.join("Cargo.toml"));
+    let output = Command::new(fixture_dir.join("target/debug/foo"))
+        .output()
+        .expect("Failed to run built binary");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "member-path ok"
+    );
+}
+
 /// Build script that copies directory trees from CARGO_MANIFEST_DIR (Nix store)
 /// preserving source permissions. Directories in the Nix store have 555 perms,
 /// so the copy creates read-only destination dirs. Writing into them must still

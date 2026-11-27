@@ -806,7 +806,9 @@ stored with a `.parent` prefix in the Nix store tree.
 ### Inputs of a build script
 
 Each unit of a local package sees only its package's own directory, so an edit
-in one package leaves every other package's derivations alone. A package at the
+in one package leaves every other package's derivations alone. The directory
+sits at its place in the workspace, so a member at `crates/foo` sees a
+`CARGO_MANIFEST_DIR` ending in `crates/foo`, as under Cargo. A package at the
 workspace root sees the root without the member directories. A build script that
 reads files outside its package directory, for example a shared `../spec/`
 tree, must name them in its package's `Cargo.toml`, relative to the package:

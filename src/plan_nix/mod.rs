@@ -387,17 +387,6 @@ pub struct NixUnit {
     /// are off.
     #[serde(default)]
     pub(crate) bin_exes: Vec<(String, Option<String>)>,
-    /// Set when this local unit was per-crate sliced off the project-src tree
-    /// (see `assign_per_crate_src_stores`): the crate's directory relative to
-    /// the project-src root, e.g. `app-common`. Slicing rewrites the
-    /// unit's source onto a flat `<hash>-<member>` store, which severs the
-    /// crate's position in the workspace; `--remap-path-prefix` rules that are
-    /// expressed relative to the project-src root must re-append this so
-    /// diagnostics show `<replacement>/<crate_rel>/...` rather than collapsing
-    /// to `<replacement>/...` and dropping the member directory. `None` for
-    /// non-sliced units and vendored crates.
-    #[serde(default)]
-    pub(crate) sliced_crate_rel: Option<String>,
     /// Codegen settings Cargo resolved for this unit.
     pub(crate) profile: profile::UnitProfile,
     /// The unit's part in a pipelined build.  See [`pipeline::split_units`].
@@ -472,19 +461,12 @@ pub fn diagnostic_path_remaps(
     let slices: std::collections::BTreeMap<String, String> = units
         .iter()
         .filter(|u| u.is_local)
-        .filter_map(|u| match &u.sliced_crate_rel {
-            Some(rel) => Some((
-                format!("{}/", u.manifest_dir),
-                format!("{}/{}/", project_dir.display(), rel),
-            )),
-            // A slice shaped like the workspace, which the root package and
-            // build-script runs with extra includes get, is rooted at the
-            // project root.
-            None => {
-                let root = store_paths::store_path_of(&u.manifest_dir, &store_dir)?;
-                (!u.manifest_dir.starts_with(src_store))
-                    .then(|| (format!("{root}/"), format!("{}/", project_dir.display())))
-            }
+        // Every slice is shaped like the workspace, so its root maps to the
+        // project root.
+        .filter_map(|u| {
+            let root = store_paths::store_path_of(&u.manifest_dir, &store_dir)?;
+            (!u.manifest_dir.starts_with(src_store))
+                .then(|| (format!("{root}/"), format!("{}/", project_dir.display())))
         })
         .collect();
     // rustc reports each source under its hash-free path, see
@@ -1429,29 +1411,9 @@ fn assign_per_crate_src_stores(
         } else {
             HashSet::new()
         };
-        if !crate_rel.is_empty() && extras.is_empty() {
-            let full = format!("{root}/{crate_rel}");
-            let key = format!("{root}\u{0}{crate_rel}");
-            let store = match per_crate.get(&key) {
-                Some(p) => p.clone(),
-                None => {
-                    let name = Path::new(&crate_rel)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("source");
-                    let p = add(name, &tree.subtree(Path::new(&crate_rel)))?;
-                    per_crate.insert(key, p.clone());
-                    p
-                }
-            };
-            rebase_unit(&mut units[i], &full, &store);
-            units[i].sliced_crate_rel = Some(crate_rel);
-            unit_src_store[i] = store;
-            continue;
-        }
-
-        // A tree shaped like the workspace: the package's own files plus the
-        // extra includes, rooted at the project source.
+        // A tree shaped like the workspace: the package's own files at their
+        // place in the project, plus the extra includes, so the package's
+        // `CARGO_MANIFEST_DIR` ends as it does under Cargo.
         let key = format!("{root}\u{0}{crate_rel}\u{0}{}", !extras.is_empty());
         let store = match per_crate.get(&key) {
             Some(p) => p.clone(),
@@ -1463,7 +1425,11 @@ fn assign_per_crate_src_stores(
                     .find(|(k, _)| k == "CARGO_PKG_NAME")
                     .map(|(_, v)| v.as_str())
                     .unwrap_or("source");
-                let p = add(name, &tree.select(&files))?;
+                // A package's empty directories stay, as in its checkout.
+                let slice = tree.select_with_dirs_under(&files, Path::new(&crate_rel), |d| {
+                    crate_rel.is_empty() && other_packages.iter().any(|p| d.starts_with(p))
+                });
+                let p = add(name, &slice)?;
                 per_crate.insert(key, p.clone());
                 p
             }
@@ -1605,7 +1571,6 @@ mod slice_tests {
             for_host: false,
             compile_test: false,
             bin_exes: Vec::new(),
-            sliced_crate_rel: None,
             profile: Default::default(),
             pipeline: Default::default(),
             drv_path: None,
@@ -1749,21 +1714,22 @@ mod slice_tests {
         let s = slice(&mut us, &src, &vendor);
 
         assert!(s.iter().all(|p| *p != src), "no unit keeps the whole tree");
-        assert_eq!(us[0].manifest_dir, s[0]);
+        assert_eq!(
+            us[0].manifest_dir,
+            format!("{}/crate-a", s[0]),
+            "a package sits at its place in the workspace"
+        );
         assert!(us[0].source_file.starts_with(&s[0]));
-        assert_eq!(us[0].sliced_crate_rel.as_deref(), Some("crate-a"));
         assert_eq!(
             s[2], s[0],
             "a build-script run without extras shares its package slice"
         );
         assert!(s[3].starts_with(&store) && s[4].starts_with(&store));
-        assert_eq!(us[3].sliced_crate_rel, None);
         assert_eq!(
             us[5].manifest_dir,
             format!("{}/crate-b", s[5]),
             "a build-script run with extras sits at its place in a workspace-shaped slice"
         );
-        assert_eq!(us[5].sliced_crate_rel, None);
         assert_eq!(us[6].manifest_dir, s[6]);
         assert_eq!(s[7], s[6], "the root package's units share one slice");
     }
@@ -1903,7 +1869,6 @@ mod unit_setup_tests {
             for_host: false,
             compile_test: false,
             bin_exes: Vec::new(),
-            sliced_crate_rel: None,
             profile: Default::default(),
             pipeline: Default::default(),
             drv_path: None,
@@ -3904,7 +3869,6 @@ mod narrow_tests {
             for_host: false,
             compile_test: false,
             bin_exes: Vec::new(),
-            sliced_crate_rel: None,
             profile: Default::default(),
             pipeline: Default::default(),
             drv_path: None,
