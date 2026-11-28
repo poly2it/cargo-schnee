@@ -898,56 +898,40 @@ fn read_custom_sys_env(content: &str) -> Vec<(String, String)> {
     }
 }
 
-/// Check whether system libraries required by -sys crates are discoverable via
-/// pkg-config.  Emits warnings for missing libraries — never errors, since some
-/// -sys crates bundle their native code and don't need external packages.
-fn check_system_libraries(
+/// The pkg-config modules that `-sys` crates' build scripts ask for and
+/// `pkg_config_path` does not hold, each with the package that needs it.
+///
+/// A `links` value is not a module name, as `libdbus-sys` declares `dbus`
+/// and asks for `dbus-1`, so only crates whose module cargo-schnee knows
+/// are checked. Any other build script reports a missing module itself.
+fn missing_system_libraries(
     nix_units: &[NixUnit],
-    pkg_config_bin: &Option<String>,
-    pkg_config_path_env: &str,
-) {
-    let pc_bin = match pkg_config_bin {
-        Some(bin) => bin,
-        None => return, // can't validate without pkg-config
-    };
-
-    // Collect unique (links_name, pkg_name) pairs from -sys crates.
-    let mut seen = std::collections::HashSet::new();
-    let mut checks: Vec<(&str, &str)> = Vec::new();
-    for u in nix_units {
-        if let Some(ref links) = u.links
-            && seen.insert(links.as_str())
-        {
-            let pkg_name = u
-                .cargo_envs
-                .iter()
-                .find(|(k, _)| k == "CARGO_PKG_NAME")
-                .map(|(_, v)| v.as_str())
-                .unwrap_or(&u.crate_name);
-            checks.push((links.as_str(), pkg_name));
-        }
-    }
-
-    for &(links_name, pkg_name) in &checks {
-        let ok = std::process::Command::new(pc_bin)
-            .arg("--exists")
-            .arg(links_name)
-            .env("PKG_CONFIG_PATH", pkg_config_path_env)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        if !ok {
-            tracing::warn!(
-                "System library '{}' (needed by {}) not found via pkg-config. \
-                 Add the corresponding package to buildInputs to make it available.",
-                links_name,
-                pkg_name,
-            );
-        }
-    }
+    pkg_config_bin: &str,
+    pkg_config_path: &str,
+) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    nix_units
+        .iter()
+        .filter_map(|u| {
+            let module = derivation::pkg_config_module(u.links.as_deref()?)?;
+            seen.insert(module).then(|| (module, unit_package_name(u)))
+        })
+        .filter(|(module, _)| {
+            // A build-script run's environment holds `PKG_CONFIG_PATH` alone,
+            // and nixpkgs' pkg-config wrapper would prefer a variable such as
+            // `PKG_CONFIG_PATH_FOR_TARGET` from the planner's environment.
+            !std::process::Command::new(pkg_config_bin)
+                .arg("--exists")
+                .arg(module)
+                .env_clear()
+                .env("PKG_CONFIG_PATH", pkg_config_path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .map(|(module, pkg)| (module.to_string(), pkg.to_string()))
+        .collect()
 }
 
 /// Run the plan-nix pipeline: extract unit graph, add derivations, emit root .drv.
@@ -2845,7 +2829,15 @@ pub fn run_plan_nix(
     )?;
 
     // Pre-flight: warn about system libraries that pkg-config can't find.
-    check_system_libraries(&nix_units, &pkg_config_bin, &pkg_config_path_env);
+    if let Some(pkg_config) = &pkg_config_bin {
+        for (module, pkg) in missing_system_libraries(&nix_units, pkg_config, &pkg_config_path_env)
+        {
+            tracing::warn!(
+                "pkg-config module '{module}' (needed by {pkg}) is not on PKG_CONFIG_PATH. \
+                 Add the package that provides it to buildInputs."
+            );
+        }
+    }
 
     // Pre-flight: a unitSetup rule matching no unit is usually a typo'd
     // package or target name and would otherwise no-op silently.
@@ -3809,6 +3801,37 @@ mod narrow_tests {
             key: "x86_64-pc-windows-msvc".into(),
             spec: ResolutionSpec::Workspace,
         }
+    }
+
+    /// A known `-sys` crate's module is checked under its own name, which
+    /// differs from the crate's `links` key, and an unknown `links` key is
+    /// not guessed at.
+    #[test]
+    fn missing_system_libraries_checks_known_modules_only() {
+        let pkg_config = util::which_command_no_deref("pkg-config")
+            .expect("pkg-config is on PATH in the development shell")
+            .to_string_lossy()
+            .into_owned();
+        let mut dbus = unit("dbus-sys", "libdbus-sys", UnitKind::BuildScriptRun, false);
+        dbus.links = Some("dbus".into());
+        let mut probe = unit("probe-sys", "probe", UnitKind::BuildScriptRun, false);
+        probe.links = Some("pkg_config_probe".into());
+        let units = [dbus, probe];
+
+        let with = tempfile::tempdir().unwrap();
+        std::fs::write(
+            with.path().join("dbus-1.pc"),
+            "Name: dbus\nDescription: d\nVersion: 1.0\n",
+        )
+        .unwrap();
+        let without = tempfile::tempdir().unwrap();
+        let missing =
+            |dir: &Path| missing_system_libraries(&units, &pkg_config, &dir.to_string_lossy());
+        assert!(missing(with.path()).is_empty());
+        assert_eq!(
+            missing(without.path()),
+            [("dbus-1".to_string(), "libdbus-sys".to_string())]
+        );
     }
 
     fn primary(unit: &NixUnit) -> bool {

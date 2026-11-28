@@ -535,11 +535,12 @@ fn concurrent_builds() {
     t2.join().expect("workspace build thread panicked");
 }
 
-// Verify that the pre-flight system library check emits a warning when a
-// -sys crate's `links` value isn't discoverable via pkg-config.
+// A `links` value is no pkg-config module name, so the pre-flight check
+// does not guess at an unknown one, and a build script that needs nothing
+// from pkg-config plans without a warning.
 #[test]
 #[ignore]
-fn fixture_sys_lib_check_warning() {
+fn fixture_sys_lib_check_does_not_guess_unknown_links() {
     let fixture_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sys-lib-check");
     let manifest = fixture_dir.join("Cargo.toml");
@@ -547,21 +548,10 @@ fn fixture_sys_lib_check_warning() {
     clean_target(&fixture_dir);
     let (_stdout, stderr) = run_schnee_build(&manifest);
 
-    // The fake-sys crate declares `links = "nonexistent_test_lib_xyz"` which
-    // cannot exist in any pkg-config database.  cargo-schnee should warn.
+    // The fake-sys crate declares `links = "nonexistent_test_lib_xyz"`.
     assert!(
-        stderr.contains("nonexistent_test_lib_xyz"),
-        "Expected warning about missing system library 'nonexistent_test_lib_xyz' in stderr:\n{}",
-        stderr,
-    );
-    assert!(
-        stderr.contains("not found via pkg-config"),
-        "Expected actionable pkg-config hint in stderr:\n{}",
-        stderr,
-    );
-    assert!(
-        stderr.contains("buildInputs"),
-        "Expected buildInputs suggestion in stderr:\n{}",
+        !stderr.contains("nonexistent_test_lib_xyz"),
+        "Unexpected warning about 'nonexistent_test_lib_xyz' in stderr:\n{}",
         stderr,
     );
 

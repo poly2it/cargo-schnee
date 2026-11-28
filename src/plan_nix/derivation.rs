@@ -29,6 +29,26 @@ const SYS_PKG_CONFIG_ENVS: &[(&str, &str, &str)] = &[
     ("zstd", "ZSTD_SYS_USE_PKG_CONFIG", "libzstd"),
 ];
 
+/// `links` values of `-sys` crates that build no bundled copy, with the
+/// pkg-config module their build script needs, which is not named after
+/// the `links` value.
+const REQUIRED_PKG_CONFIG_MODULES: &[(&str, &str)] = &[("dbus", "dbus-1")];
+
+/// The pkg-config module the build script of a crate with `links` value
+/// `links` asks for, when cargo-schnee knows it.
+pub(super) fn pkg_config_module(links: &str) -> Option<&'static str> {
+    SYS_PKG_CONFIG_ENVS
+        .iter()
+        .find(|(k, _, _)| *k == links)
+        .map(|(_, _, module)| *module)
+        .or_else(|| {
+            REQUIRED_PKG_CONFIG_MODULES
+                .iter()
+                .find(|(k, _)| *k == links)
+                .map(|(_, module)| *module)
+        })
+}
+
 /// Keys of the build-script-run units whose `cargo:rustc-link-search`
 /// directives reach `unit`'s linker. Their `cargo:rustc-link-lib` ones do
 /// not: rustc records each library in the rlib of the crate whose build
