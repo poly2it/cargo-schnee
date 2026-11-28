@@ -158,6 +158,30 @@
                 touch $out
               '';
 
+            # Installed binaries are stripped as stdenv strips them, unless
+            # `dontStrip` is set, and `separateDebugInfo` keeps the debug
+            # info in a `debug` output.
+            strip-installed =
+              let
+                src = ./tests/fixtures/debug-info;
+                build = extra: self.lib.buildPackage ({
+                  inherit pkgs src;
+                  cargoLock = src + "/Cargo.lock";
+                } // extra);
+                stripped = build { };
+                unstripped = build { dontStrip = true; };
+                separate = build { separateDebugInfo = true; };
+              in
+              pkgs.runCommand "strip-installed-check" { nativeBuildInputs = [ pkgs.binutils ]; } ''
+                debug_sections() { readelf -S "$1" | grep -c '\.debug_info' || true; }
+                [ "$(${stripped}/bin/debug-info)" = "debug-info ok" ]
+                [ "$(debug_sections ${stripped}/bin/debug-info)" = 0 ]
+                [ "$(debug_sections ${unstripped}/bin/debug-info)" != 0 ]
+                [ "$(debug_sections ${separate}/bin/debug-info)" = 0 ]
+                find ${separate.debug}/lib/debug -name '*.debug' | grep -q .
+                touch $out
+              '';
+
             # A build script runs a tool listed only in `nativeBuildInputs`.
             native-build-input-tool =
               let src = ./tests/fixtures/native-tool;

@@ -221,6 +221,9 @@ pub(super) struct CargoContext {
     pub(super) tool_dirs: Vec<String>,
     /// The closure of the packages `tool_dirs` belong to.
     pub(super) tool_closure: Vec<String>,
+    /// Whether linked outputs carry a GNU build ID, which stdenv's
+    /// `separateDebugInfo` needs to file their debug info by.
+    pub(super) link_build_id: bool,
     /// `RUSTC_LINKER` for a build script whose `TARGET` is the cross target,
     /// set when `CARGO_TARGET_<TRIPLE>_LINKER` configures that linker.
     pub(super) target_linker: Option<String>,
@@ -463,6 +466,7 @@ pub(super) fn construct_derivation(
             path_prefix_remaps,
             src_store,
             &config_env_names,
+            cargo_context.link_build_id,
             setup_scripts,
             &check,
         )?,
@@ -892,6 +896,8 @@ pub(super) fn build_compile_script(
     src_store: &str,
     // Names of the `[env]` table, which a test binary sees when it runs.
     config_env_names: &[String],
+    // Whether the linker gives the output a GNU build ID.
+    link_build_id: bool,
     // Matched setup script store paths.  See `construct_derivation` doc.
     setup_scripts: &[String],
     // Runs `schnee-refs` once rustc succeeds, empty for an unchecked unit.
@@ -928,6 +934,10 @@ pub(super) fn build_compile_script(
                 parts.push("target-feature=+crt-static".into());
             }
         }
+    }
+    if link_build_id && unit.needs_linker && !target.is_msvc() {
+        parts.push("-C".into());
+        parts.push("link-arg=-Wl,--build-id".into());
     }
     if links_for_target(unit, target) {
         for lib_dir in native_lib_dirs {
@@ -2367,6 +2377,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
+            false,
             setup_scripts,
             "",
         )
@@ -2686,6 +2697,7 @@ mod tests {
             config_env_store: None,
             tool_dirs: vec![],
             tool_closure: vec![],
+            link_build_id: false,
             target_linker: Some("/nix/store/cross-cc/bin/aarch64-unknown-linux-gnu-gcc".into()),
             target_linker_closure: vec![],
         }
@@ -2817,6 +2829,7 @@ mod tests {
             &[],
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-my-lib",
             &[],
+            false,
             &[],
             "",
         )
@@ -2907,6 +2920,44 @@ mod tests {
         (units, key_to_idx, dep_drv_map)
     }
 
+    /// A linking unit asks the linker for a GNU build ID only when
+    /// `separateDebugInfo` needs one.
+    #[test]
+    fn link_build_id_reaches_linking_units_when_asked() {
+        let mut app = make_doc_unit("app", &[], &[], true);
+        app.kind = UnitKind::Compile;
+        app.crate_types = vec!["bin".into()];
+        app.needs_linker = true;
+        let units = vec![app];
+        let key_to_idx = HashMap::from([(units[0].key.clone(), 0_usize)]);
+        let script = |build_id: bool| {
+            build_compile_script(
+                &units[0],
+                &units,
+                &key_to_idx,
+                &HashMap::new(),
+                "/nix/store/rustc-bin/bin/rustc",
+                "",
+                "/nix/store/rust-sysroot",
+                "/nix/store/coreutils/bin",
+                "/nix/store/cc/bin",
+                &TargetConfig::native(),
+                &[],
+                &[],
+                &[],
+                &[],
+                SRC_STORE,
+                &[],
+                build_id,
+                &[],
+                "",
+            )
+            .unwrap()
+        };
+        assert!(script(true).contains("-C link-arg=-Wl,--build-id"));
+        assert!(!script(false).contains("--build-id"));
+    }
+
     fn cross_link_script(units: &[NixUnit], dep_drv_map: &HashMap<String, String>) -> String {
         let key_to_idx = units
             .iter()
@@ -2930,6 +2981,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
+            false,
             &[],
             "",
         )
@@ -3528,6 +3580,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
+            false,
             &[],
             "",
         )
@@ -3605,6 +3658,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
+            false,
             &[],
             "",
         )
@@ -3692,6 +3746,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
+            false,
             &[],
             "",
         )

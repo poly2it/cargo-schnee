@@ -2761,6 +2761,7 @@ pub fn run_plan_nix(
         config_env,
         config_env_store,
         tool_dirs,
+        link_build_id: std::env::var_os("CARGO_SCHNEE_BUILD_ID").is_some(),
         tool_closure: {
             let mut closure: Vec<String> = tool_stores
                 .iter()

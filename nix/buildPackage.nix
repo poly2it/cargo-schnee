@@ -103,6 +103,11 @@
   # build.
   runtimeReferences ? [],
   postFixup ? "",
+  # stdenv's fixup strips the installed binaries' debug info unless
+  # `dontStrip` is set. `separateDebugInfo` moves it to a `debug` output
+  # instead.
+  dontStrip ? false,
+  separateDebugInfo ? false,
   meta ? {},
   dontBuild ? false,
   installPhase ? null,
@@ -142,15 +147,14 @@ let
   # cargoHash needs the cargoLock vendor path. doCheck inline runs the
   # test phase in the same drv as the build; the new pipeline splits
   # build and test into separate derivations, so use lib.testPackage
-  # instead. postBuild / postCheck / postFixup were buildRustPackage
-  # hook points with no equivalent in the direct-derivation model.
+  # instead. postBuild / postCheck were buildRustPackage hook points with
+  # no equivalent in the direct-derivation model.
   unsupported = lib.filterAttrs (n: v: v) {
     "cargoHash" = cargoHash != null;
     "doCheck = true (use lib.testPackage)" = doCheck;
     "preCheck (use lib.testPackage)" = preCheck != "";
     "postCheck (use lib.testPackage)" = postCheck != "";
     "postBuild" = postBuild != "";
-    "postFixup" = postFixup != "";
     "dontBuild" = dontBuild;
     "installPhase override" = installPhase != null;
     "hostPkgs (cross-compile not yet validated)" = hostPkgs != null;
@@ -531,6 +535,11 @@ let
     }
     // lib.optionalAttrs (unitSetupJson != null) {
       CARGO_SCHNEE_UNIT_SETUP = unitSetupJson;
+    }
+    # stdenv files separated debug info by the binary's build ID, which the
+    # linker gives it only when asked.
+    // lib.optionalAttrs separateDebugInfo {
+      CARGO_SCHNEE_BUILD_ID = "1";
     };
 
   envExportLines = lib.concatMapStrings
@@ -745,17 +754,23 @@ let
     if intent == "doc" then ""
     else ''rmdir --ignore-fail-on-non-empty $out/bin $out/lib 2>/dev/null || true'';
 
-  installed = pkgs.runCommand "${finalPname}-${finalVersion}" ({
-    inherit meta;
+  # The install runs stdenv's fixup after it, which strips debug info and
+  # runs `postFixup`, as for any stdenv package.
+  installed = pkgs.stdenv.mkDerivation ({
+    pname = finalPname;
+    version = finalVersion;
+    inherit meta dontStrip separateDebugInfo postFixup;
+    dontUnpack = true;
+    dontConfigure = true;
+    dontBuild = true;
+    # patchelf and strip do not work on PE binaries.
+    dontFixup = isWindows;
     aggregator = aggregatorOutput;
     # Forward the caller's `nativeBuildInputs` so their setup hooks
     # (e.g. `makeWrapper`'s `wrapProgram`, `installShellFiles`) load in
-    # `postInstall`.  autoPatchelfHook rewrites each installed ELF's RUNPATH
-    # from its actual DT_NEEDED against `buildInputs`, so dynamically-linked
-    # binaries find their libraries without an LD_LIBRARY_PATH wrapper; static
-    # binaries and Windows PE outputs have nothing to patch and are untouched.
-    nativeBuildInputs = nativeBuildInputs
-      ++ lib.optionals (!isWindows) [ pkgs.autoPatchelfHook ];
+    # `postInstall`.  A binary finds its libraries through the RUNPATH the
+    # linker wrapper wrote in its own unit.
+    inherit nativeBuildInputs;
     inherit buildInputs;
     passthru = { inherit planner aggregatorWrapper aggregatorOutput; };
   } // lib.optionalAttrs (isWindows && intent != "doc") {
@@ -764,8 +779,9 @@ let
     # name. A Windows binary refers to nothing that `postInstall` does not
     # add.
     allowedReferences = runtimeReferences;
-  }) ''
-    set -euo pipefail
+  } // {
+    installPhase = ''
+    runHook preInstall
     ${installInit}
     # Walk each root-N symlink in the aggregator output.  Each
     # symlink target is a single cargo-schnee root drv's $out
@@ -799,7 +815,9 @@ let
     done
     ${installFinish}
     ${postInstall}
+    runHook postInstall
   '';
+  });
 
 in
   installed

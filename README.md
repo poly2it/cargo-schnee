@@ -967,10 +967,14 @@ cargo-schnee.lib.buildPackage { inherit pkgs src cargoDeps; }
 Other supported attributes include `rustToolchain`, `target`, `buildInputs`,
 `nativeBuildInputs`, `cargoExtraArgs`, `env`, `passthruEnv`, `extraSources`,
 `unitSetup`, `buildType`, `features`, `noDefaultFeatures`, `preBuild`,
-`postInstall`, and `meta`. `cargoHash`, `hostPkgs`, `doCheck`, `preCheck`,
-`postCheck`, `postBuild`, `postFixup`, `dontBuild` and `installPhase` are
-rejected with an error. Tests run through `lib.testPackage` instead of
-`doCheck`.
+`postInstall`, `postFixup`, `dontStrip`, `separateDebugInfo`, and `meta`.
+`cargoHash`, `hostPkgs`, `doCheck`, `preCheck`, `postCheck`, `postBuild`,
+`dontBuild` and `installPhase` are rejected with an error. Tests run through
+`lib.testPackage` instead of `doCheck`.
+
+The installed output goes through stdenv's fixup, as any stdenv package does.
+It strips the binaries' debug info unless `dontStrip` is set, and
+`separateDebugInfo` keeps that debug info in a `debug` output instead.
 
 `lib.testPackage` runs each test binary as `cargo test` does: in its
 package's directory, inside a writable copy of `src`, with the variables
