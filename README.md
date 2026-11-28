@@ -964,6 +964,11 @@ in
 cargo-schnee.lib.buildPackage { inherit pkgs src cargoDeps; }
 ```
 
+The vendor directory's `.cargo/config.toml` points every source at the
+directory by its absolute path, so another tool that runs cargo over the
+vendored sources, such as `cargo metadata`, `cargo about` or `cargo deny`, can
+use it in place or copied to `$CARGO_HOME`.
+
 Other supported attributes include `rustToolchain`, `target`, `buildInputs`,
 `nativeBuildInputs`, `cargoExtraArgs`, `env`, `passthruEnv`, `extraSources`,
 `unitSetup`, `buildType`, `features`, `noDefaultFeatures`, `preBuild`,

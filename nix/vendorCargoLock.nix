@@ -170,6 +170,18 @@ let
       ${lib.concatLines entry}EOF
     '';
   gitSources = lib.unique (map (p: lib.head (lib.splitString "#" p.source)) gitPackages);
+
+  # crates.io is `crates-io`, so its index takes no block of its own, which
+  # Cargo would reject as a second definition of `crates-io`.
+  cratesIo = "registry+https://github.com/rust-lang/crates.io-index";
+  otherRegistries = lib.unique (map (p: lib.removePrefix "registry+" p.source)
+    (builtins.filter (p: p.source != cratesIo) registryPackages));
+  registryConfig = lib.concatMapStrings (registry: ''
+
+    [source."${registry}"]
+    registry = "${registry}"
+    replace-with = "vendored-sources"
+  '') otherRegistries;
 in
 
 assert lib.assertMsg (invalidModes == {}) ''
@@ -190,7 +202,15 @@ pkgs.runCommand "cargo-vendor-dir" {
 } ''
   mkdir -p $out/.cargo
   ln -s ${lockFile} $out/Cargo.lock
-  cat ${registryVendor}/.cargo/config.toml > $out/.cargo/config.toml
+  # The directory is absolute, so the config also works copied to
+  # `$CARGO_HOME`, as a tool that runs cargo over these sources needs it.
+  cat > $out/.cargo/config.toml <<EOF
+  [source.crates-io]
+  replace-with = "vendored-sources"
+
+  [source.vendored-sources]
+  directory = "$out"
+  ${registryConfig}EOF
   for entry in ${registryVendor}/*; do
     [ "$(basename "$entry")" = Cargo.lock ] || cp -P "$entry" $out/
   done

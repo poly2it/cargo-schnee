@@ -182,6 +182,29 @@
                 touch $out
               '';
 
+            # Plain cargo reads the vendor directory's config from
+            # `$CARGO_HOME`, as `cargo about` or `cargo deny` would.
+            vendor-config-for-cargo =
+              let
+                src = ./tests/fixtures/cxx-bridge;
+                vendor = self.lib.vendorCargoLock {
+                  inherit pkgs;
+                  lockFile = src + "/Cargo.lock";
+                };
+              in
+              pkgs.runCommand "vendor-config-for-cargo-check" {
+                nativeBuildInputs = [ pkgs.cargo ];
+              } ''
+                export CARGO_HOME=$TMPDIR/cargo-home
+                mkdir -p $CARGO_HOME
+                cp ${vendor}/.cargo/config.toml $CARGO_HOME/config.toml
+                cp -r ${src} work
+                chmod -R u+w work
+                cd work
+                cargo metadata --offline --format-version 1 > /dev/null
+                touch $out
+              '';
+
             # A build script runs a tool listed only in `nativeBuildInputs`.
             native-build-input-tool =
               let src = ./tests/fixtures/native-tool;
