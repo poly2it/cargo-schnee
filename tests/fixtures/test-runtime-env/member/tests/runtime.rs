@@ -21,6 +21,12 @@ fn runs_with_cargo_runtime_environment() {
     assert!(Path::new(&var("OUT_DIR")).is_dir());
     assert!(Path::new(&var("CARGO_BIN_EXE_member")).is_file());
     assert_eq!(var("SCHNEE_FROM_BUILD_SCRIPT"), "1");
+    // A path the build script hands over resolves while the test runs.
+    assert!(
+        Path::new(&var("SCHNEE_DATA_DIR"))
+            .join("fixture.txt")
+            .is_file()
+    );
     assert_eq!(var("SCHNEE_CONFIG_ENV"), "from-config");
 
     let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));

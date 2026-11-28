@@ -959,6 +959,25 @@ fn fixture_compile_units_see_extra_includes() {
     }
 }
 
+/// A path a build script hands rustc through `cargo::rustc-env` reaches the
+/// binary as a string with no store reference, and still resolves for
+/// `include_str!` and `include!`.
+#[test]
+#[ignore]
+fn fixture_rustc_env_paths() {
+    let fixture_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rustc-env-paths");
+    clean_target(&fixture_dir);
+    run_schnee_build(&fixture_dir.join("Cargo.toml"));
+    let output = Command::new(fixture_dir.join("target/debug/rustc-env-paths"))
+        .output()
+        .expect("Failed to run built binary");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "true hello generated"
+    );
+}
+
 /// Build script that copies directory trees from CARGO_MANIFEST_DIR (Nix store)
 /// preserving source permissions. Directories in the Nix store have 555 perms,
 /// so the copy creates read-only destination dirs. Writing into them must still

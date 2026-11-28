@@ -840,6 +840,14 @@ PDB, and clang-cl records each object's own path in its CodeView data. Neither
 offers a remapping, so the hashes in PDB, rlib and `.lib` files are overwritten
 with `e`.
 
+`--remap-path-prefix` does not reach a value that `env!` puts into the
+output. A store path in a build script's `cargo::rustc-env` value therefore
+reaches rustc as `/proc/self/fd/<n>/...`, on a descriptor the unit opens on
+that store path. The value holds no store hash, so a doc URL built from
+`CARGO_MANIFEST_DIR` is no runtime reference, and rustc and proc macros still
+resolve it, so `include!(env!("..."))` reads the file it names. A test binary
+sees the store path itself when it runs.
+
 Each unit whose code reaches a root declares what its output may refer to. A
 library may refer to nothing, which Nix checks through `allowedReferences`. A
 linked binary may refer to the store paths its dynamic loader reads, that is

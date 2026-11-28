@@ -154,13 +154,43 @@ const C_FLAG_PROBE: &str = concat!(
     r#"printf '%s' "$__o"; return 0; fi; done; return 1; } && "#,
 );
 
-/// Shell fragment, run where a build script's `cargo:rustc-env` value is in
-/// `$v`, adding a remap for the store root the value names. A path that
-/// reaches rustc this way, such as a code generator's output directory
-/// that `include!` reads, is known only once the build script has run.
-pub(super) fn rustc_env_remap(store_dir: &str) -> String {
+/// The first descriptor [`rustc_env_case`] opens a store root on.
+pub(super) const RUSTC_ENV_FD_BASE: i32 = 1100;
+
+/// Shell for the `cargo:rustc-env=*)` branch of a loop over a build
+/// script's output, run with the line in `$line`.
+///
+/// A value may name a store path two ways. As a string that `env!` puts
+/// into the output, such as a doc URL, it must hold no store hash. As a
+/// path rustc reads, such as generated code that `include!(env!(..))`
+/// includes, it must still resolve. So each store root a value names is
+/// opened on a descriptor from [`RUSTC_ENV_FD_BASE`] up, in order of first
+/// appearance, and the value names it as `/proc/self/fd/<n>`, which rustc
+/// and its proc macros resolve and which is the same on every machine.
+/// `--remap-path-prefix` shows that path as `/schnee/<name>`. With
+/// `record_runtime`, the original pair goes to `_rt_orig`, because a test
+/// binary runs with none of the descriptors open.
+pub(super) fn rustc_env_case(store_dir: &str, record_runtime: bool) -> String {
+    let record = if record_runtime {
+        r#"_rt_orig+=("$kv"); "#
+    } else {
+        ""
+    };
     format!(
-        r#"case "$v" in {store_dir}/*) r="${{v#{store_dir}/}}"; r="${{r%%/*}}"; EXTRA_ARGS="$EXTRA_ARGS --remap-path-prefix={store_dir}/$r={VIRTUAL_ROOT}/${{r:33}}" ;; esac; "#
+        concat!(
+            r#"kv="${{line#cargo:rustc-env=}}"; _n="${{kv%%=*}}"; v="${{kv#*=}}"; {record}"#,
+            r#"_re='({store_dir}/[0-9a-z]{{32}}-[A-Za-z0-9+._?=-]*)'; "#,
+            r#"while [[ $v =~ $_re ]]; do _r="${{BASH_REMATCH[1]}}"; "#,
+            r#"if [ -z "${{_env_fd[$_r]:-}}" ]; then _env_fd[$_r]=$_next_fd; "#,
+            r#"if [ -e "$_r" ]; then eval "exec $_next_fd<\"\$_r\""; fi; _b="${{_r##*/}}"; "#,
+            r#"EXTRA_ARGS="$EXTRA_ARGS --remap-path-prefix=/proc/self/fd/$_next_fd={virtual_root}/${{_b:33}}"; "#,
+            r#"_next_fd=$((_next_fd + 1)); fi; "#,
+            r#"v="${{v//"$_r"/"/proc/self/fd/${{_env_fd[$_r]}}"}}"; done; "#,
+            r#"case "$_n" in ""|[0-9]*|*[!A-Za-z0-9_]*) _bs_env+=("$_n=$v") ;; *) export "$_n=$v" ;; esac; "#,
+        ),
+        record = record,
+        store_dir = store_dir,
+        virtual_root = VIRTUAL_ROOT,
     )
 }
 
@@ -356,6 +386,47 @@ pub(super) fn tool_drv_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store root a `cargo:rustc-env` value names is opened once on a
+    /// descriptor and named by it, and a root missing from the sandbox is
+    /// renamed without failing the script.
+    #[test]
+    fn rustc_env_case_names_store_roots_by_descriptor() {
+        let store = tempfile::tempdir().unwrap();
+        let store_dir = store.path().to_string_lossy().into_owned();
+        let root = format!("{store_dir}/{}-src", "a".repeat(32));
+        std::fs::create_dir_all(format!("{root}/data")).unwrap();
+        std::fs::write(format!("{root}/data/x"), "content").unwrap();
+        let missing = format!("{store_dir}/{}-gone", "b".repeat(32));
+        let script = format!(
+            r#"EXTRA_ARGS="" && _bs_env=() && declare -A _env_fd=() && _next_fd={base} && for line in "cargo:rustc-env=DOC=file://{root}/data" "cargo:rustc-env=FILE={root}/data/x" "cargo:rustc-env=GONE={missing}/y" "cargo:rustc-env=A-B={root}"; do case "$line" in cargo:rustc-env=*) {case};; esac; done; printf '%s\n' "$DOC" "$FILE" "$GONE" "${{_bs_env[@]}}" "$(cat "$FILE")" "$EXTRA_ARGS""#,
+            base = RUSTC_ENV_FD_BASE,
+            case = rustc_env_case(&store_dir, false),
+        );
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let lines: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(lines[0], "file:///proc/self/fd/1100/data");
+        assert_eq!(lines[1], "/proc/self/fd/1100/data/x");
+        assert_eq!(lines[2], "/proc/self/fd/1101/y");
+        assert_eq!(lines[3], "A-B=/proc/self/fd/1100");
+        assert_eq!(lines[4], "content");
+        assert_eq!(
+            lines[5].trim(),
+            format!(
+                "--remap-path-prefix=/proc/self/fd/1100={VIRTUAL_ROOT}/src \
+                 --remap-path-prefix=/proc/self/fd/1101={VIRTUAL_ROOT}/gone"
+            )
+        );
+    }
 
     #[test]
     fn virtual_path_drops_the_store_directory_and_the_hash() {

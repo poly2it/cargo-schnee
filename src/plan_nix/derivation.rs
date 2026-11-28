@@ -279,7 +279,7 @@ fn test_runtime_env_fragment(
     config_env_names: &[String],
     coreutils_bin_dir: &str,
 ) -> String {
-    let mut names: Vec<String> = config_env_names.to_vec();
+    let mut names: Vec<String> = Vec::new();
     names.extend(
         unit.cargo_envs
             .iter()
@@ -305,13 +305,20 @@ fn test_runtime_env_fragment(
         .strip_prefix(src_store)
         .unwrap_or("")
         .trim_start_matches('/');
-    format!(
-        r#"{{ for _n in {names} $_rt_names; do if _v=$({printenv} "$_n"); then printf '%s=%s\0' "$_n" "$_v"; fi; done; [ ${{#_bs_env[@]}} -eq 0 ] || printf '%s\0' "${{_bs_env[@]}}"; }} > $out/schnee-test-env && printf '%s' {dir} > $out/schnee-test-package-dir && "#,
-        names = names
+    let quoted = |names: &[String]| {
+        names
             .iter()
             .map(|n| shell_quote(n))
             .collect::<Vec<_>>()
-            .join(" "),
+            .join(" ")
+    };
+    // Later entries win, so the order is Cargo's: the `[env]` table, then
+    // the build script's `cargo::rustc-env` pairs with their store paths as
+    // the build script wrote them, then Cargo's own variables.
+    format!(
+        r#"{{ for _n in {config}; do if _v=$({printenv} "$_n"); then printf '%s=%s\0' "$_n" "$_v"; fi; done; [ ${{#_rt_orig[@]}} -eq 0 ] || printf '%s\0' "${{_rt_orig[@]}}"; for _n in {names}; do if _v=$({printenv} "$_n"); then printf '%s=%s\0' "$_n" "$_v"; fi; done; }} > $out/schnee-test-env && printf '%s' {dir} > $out/schnee-test-package-dir && "#,
+        config = quoted(config_env_names),
+        names = quoted(&names),
         printenv = shell_quote(&format!("{coreutils_bin_dir}/printenv")),
         dir = shell_quote(package_dir),
     )
@@ -1065,9 +1072,12 @@ pub(super) fn build_compile_script(
     // Initialize EXTRA_ARGS for build script directives
     // A `cargo:rustc-env` name Bash cannot export reaches the compiler
     // through `env` from `_bs_env`.
-    script.push_str(r#"EXTRA_ARGS="" && _bs_env=() && "#);
+    script.push_str(&format!(
+        r#"EXTRA_ARGS="" && _bs_env=() && declare -A _env_fd=() && _next_fd={} && "#,
+        super::references::RUSTC_ENV_FD_BASE
+    ));
     if unit.kind == UnitKind::TestCompile {
-        script.push_str(r#"_rt_names="" && "#);
+        script.push_str(r#"_rt_orig=() && "#);
     }
 
     // Parse build script output if we depend on one
@@ -1080,16 +1090,14 @@ pub(super) fn build_compile_script(
         } else {
             ""
         };
-        let record = if unit.kind == UnitKind::TestCompile {
-            r#" _rt_names="$_rt_names ${kv%%=*}";"#
-        } else {
-            ""
-        };
         // Read cargo: directives from own build script output
         script.push_str(&format!(
-            r#"export OUT_DIR={ph}/out_dir && if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-cfg=*) EXTRA_ARGS="$EXTRA_ARGS --cfg ${{line#cargo:rustc-cfg=}}" ;; cargo:rustc-env=*) kv="${{line#cargo:rustc-env=}}"; v="${{kv#*=}}"; _n="${{kv%%=*}}"; case "$_n" in ""|[0-9]*|*[!A-Za-z0-9_]*) _bs_env+=("$kv") ;; *) export "$_n=$v" ;; esac;{record} {env_remap};; {link_lib}cargo:rustc-link-search=*) EXTRA_ARGS="$EXTRA_ARGS -L ${{line#cargo:rustc-link-search=}}" ;; esac; done < {ph}/output; fi && "#,
+            r#"export OUT_DIR={ph}/out_dir && if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-cfg=*) EXTRA_ARGS="$EXTRA_ARGS --cfg ${{line#cargo:rustc-cfg=}}" ;; cargo:rustc-env=*) {env_case};; {link_lib}cargo:rustc-link-search=*) EXTRA_ARGS="$EXTRA_ARGS -L ${{line#cargo:rustc-link-search=}}" ;; esac; done < {ph}/output; fi && "#,
             ph = bs_placeholder,
-            env_remap = super::references::rustc_env_remap(&super::store_paths::store_dir()),
+            env_case = super::references::rustc_env_case(
+                &super::store_paths::store_dir(),
+                unit.kind == UnitKind::TestCompile,
+            ),
         ));
     }
 
@@ -1272,7 +1280,10 @@ fn build_doc_script(
     // Initialize EXTRA_ARGS for build script directives
     // A `cargo:rustc-env` name Bash cannot export reaches the compiler
     // through `env` from `_bs_env`.
-    script.push_str(r#"EXTRA_ARGS="" && _bs_env=() && "#);
+    script.push_str(&format!(
+        r#"EXTRA_ARGS="" && _bs_env=() && declare -A _env_fd=() && _next_fd={} && "#,
+        super::references::RUSTC_ENV_FD_BASE
+    ));
 
     // Let the stable-reporting toolchain accept the `-Z unstable-options`
     // gate that rustdoc requires for `--remap-path-prefix`.
@@ -1286,9 +1297,9 @@ fn build_doc_script(
     {
         let bs_placeholder = downstream_placeholder(bs_drv, "out")?;
         script.push_str(&format!(
-            r#"export OUT_DIR={ph}/out_dir && if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-cfg=*) EXTRA_ARGS="$EXTRA_ARGS --cfg ${{line#cargo:rustc-cfg=}}" ;; cargo:rustc-env=*) kv="${{line#cargo:rustc-env=}}"; v="${{kv#*=}}"; _n="${{kv%%=*}}"; case "$_n" in ""|[0-9]*|*[!A-Za-z0-9_]*) _bs_env+=("$kv") ;; *) export "$_n=$v" ;; esac; {env_remap};; esac; done < {ph}/output; fi && "#,
+            r#"export OUT_DIR={ph}/out_dir && if [ -f {ph}/output ]; then while IFS= read -r line; do case "$line" in cargo:rustc-cfg=*) EXTRA_ARGS="$EXTRA_ARGS --cfg ${{line#cargo:rustc-cfg=}}" ;; cargo:rustc-env=*) {env_case};; esac; done < {ph}/output; fi && "#,
             ph = bs_placeholder,
-            env_remap = super::references::rustc_env_remap(&super::store_paths::store_dir()),
+            env_case = super::references::rustc_env_case(&super::store_paths::store_dir(), false),
         ));
     }
 
