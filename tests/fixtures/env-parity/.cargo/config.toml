@@ -1,0 +1,6 @@
+[env]
+PARITY_CONFIG_ENV = "from-config"
+PARITY_CONFIG_RELATIVE = { value = "sys", relative = true }
+
+[build]
+rustflags = ["--cfg", "parity_flag"]

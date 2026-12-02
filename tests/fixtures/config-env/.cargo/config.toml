@@ -1,0 +1,5 @@
+[env]
+SCHNEE_PLAIN = "plain"
+SCHNEE_DATA = { value = "data", relative = true }
+# Cargo never lets `[env]` replace a variable it sets itself.
+CARGO_PKG_NAME = { value = "wrong", force = true }

@@ -1,0 +1,2 @@
+[env]
+SCHNEE_CONFIG_ENV = "from-config"

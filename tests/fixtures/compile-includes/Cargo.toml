@@ -1,0 +1,6 @@
+[workspace]
+resolver = "3"
+members = ["crates/reader", "crates/common-reader"]
+
+[workspace.metadata.schnee]
+extra-includes = ["common/**"]

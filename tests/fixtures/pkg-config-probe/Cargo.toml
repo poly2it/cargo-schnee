@@ -1,0 +1,7 @@
+[package]
+name = "pkg-config-probe"
+version = "0.1.0"
+edition = "2024"
+links = "pkg_config_probe"
+
+[workspace]
