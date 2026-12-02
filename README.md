@@ -1011,9 +1011,18 @@ links. In a devshell, set `LIBRARY_PATH` to the same directories.
 `nativeBuildInputs` reaches every build-script run, together with what it
 propagates. The `bin` directory of each package is on the script's `PATH`,
 so a build script that runs `protoc` or `cmake` finds it as under Cargo.
-Every unit that links has the same directories on its `PATH`, after the C
-compiler, so a linker driver finds a tool that a flag such as
-`-fuse-ld=mold` names.
+A unit that links takes none of these tools by default, so a package added
+to `nativeBuildInputs` leaves its derivation alone. It takes what its link
+names:
+
+- The tool that a `-fuse-ld=<name>` link argument in its rustflags names.
+  GCC and Clang look that up as `ld.<name>`, which the planner resolves on
+  its own `PATH`, so the package that holds it belongs in
+  `nativeBuildInputs`. A name the planner does not find is left to the C
+  compiler, which ships `ld.bfd` itself.
+- The packages of `linkerInputs`, for a tool that no flag names, such as one
+  a linker wrapper script runs. Their `bin` directories are on the `PATH` of
+  every unit that links.
 
 A linker that `[target.<triple>]` of `.cargo/config.toml` or
 `CARGO_TARGET_<TRIPLE>_LINKER` sets for the build machine's triple links

@@ -1,3 +1,4 @@
+use super::link_tools::LinkTool;
 use super::pipeline::PipelineRole;
 use super::references::{Contract, Policy, Remap, normalised};
 use super::util::{TEST_MANIFEST_DIR_FD, collect_store_paths, shell_quote, test_manifest_dir};
@@ -255,6 +256,14 @@ pub(super) struct CargoContext {
     pub(super) host_linker: Option<String>,
     /// The closure of `host_linker`.
     pub(super) host_linker_closure: Vec<String>,
+    /// Each tool a `-fuse-ld=` among the units' rustflags names, with its
+    /// closure.
+    pub(super) link_tools: Vec<(LinkTool, Vec<String>)>,
+    /// The `bin` directories of `linkerInputs` and what they propagate,
+    /// which every linking unit has on `PATH`.
+    pub(super) linker_input_dirs: Vec<String>,
+    /// The closure of the packages `linker_input_dirs` belong to.
+    pub(super) linker_input_closure: Vec<String>,
 }
 
 impl CargoContext {
@@ -277,14 +286,60 @@ impl CargoContext {
         }
     }
 
+    /// The tools `unit`'s own rustflags name through `-fuse-ld=`. The
+    /// lookup of `ld.<name>` holds for an ELF target, so a unit built for a
+    /// cross target of another object format has none.
+    fn link_tools_for<'a>(
+        &'a self,
+        unit: &NixUnit,
+        target: &TargetConfig,
+    ) -> impl Iterator<Item = &'a (LinkTool, Vec<String>)> {
+        let elf = unit.for_host || !(target.is_msvc() || target.target_triple.contains("apple"));
+        let values = if elf {
+            super::link_tools::fuse_ld_values(&unit.profile.rustflags)
+        } else {
+            Vec::new()
+        };
+        self.link_tools
+            .iter()
+            .filter(move |(tool, _)| values.contains(&tool.value))
+    }
+
     /// `PATH` of a unit that links: the C compiler's directory, then the
-    /// tools of `nativeBuildInputs`, among which a linker driver finds what
-    /// a flag such as `-fuse-ld=mold` names.
-    fn link_path(&self, cc_bin_dir: &str) -> String {
-        std::iter::once(cc_bin_dir)
-            .chain(self.tool_dirs.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join(":")
+    /// directory of each tool its link names, then those of `linkerInputs`.
+    /// The other tools of `nativeBuildInputs` stay out, so a change to them
+    /// leaves the unit's derivation alone.
+    fn link_path(&self, cc_bin_dir: &str, unit: &NixUnit, target: &TargetConfig) -> String {
+        let mut dirs = vec![cc_bin_dir];
+        let named = self
+            .link_tools_for(unit, target)
+            .filter_map(|(tool, _)| tool.bin_dir.as_deref());
+        for dir in named.chain(self.linker_input_dirs.iter().map(String::as_str)) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs.join(":")
+    }
+
+    /// The store paths a linking `unit` needs for its link beyond the C
+    /// compiler: the configured linker, each tool its link names, and
+    /// `linkerInputs`, with their closures.
+    fn link_closure(&self, unit: &NixUnit, target: &TargetConfig) -> Vec<String> {
+        let linker: &[String] = if unit.for_host {
+            &self.host_linker_closure
+        } else {
+            &[]
+        };
+        let named = self
+            .link_tools_for(unit, target)
+            .flat_map(|(_, closure)| closure.iter().cloned());
+        linker
+            .iter()
+            .cloned()
+            .chain(named)
+            .chain(self.linker_input_closure.iter().cloned())
+            .collect()
     }
 }
 
@@ -660,10 +715,7 @@ pub(super) fn construct_derivation(
             input_srcs.extend(cargo_context.linker_closure_for(unit).iter().cloned());
         }
     } else if unit.needs_linker {
-        input_srcs.extend(cargo_context.tool_closure.iter().cloned());
-        if unit.for_host {
-            input_srcs.extend(cargo_context.host_linker_closure.iter().cloned());
-        }
+        input_srcs.extend(cargo_context.link_closure(unit, target));
     }
     // clippy-driver's closure is added only to local units that actually run
     // clippy.  Adding it unconditionally would invalidate dep unit caches.
@@ -1107,7 +1159,7 @@ pub(super) fn build_compile_script(
     if unit.needs_linker {
         script.push_str(&format!(
             "export PATH={} && ",
-            shell_quote(&tools.link_path(cc_bin_dir))
+            shell_quote(&tools.link_path(cc_bin_dir, unit, target))
         ));
     }
 
@@ -2775,6 +2827,9 @@ mod tests {
             target_linker_closure: vec![],
             host_linker: None,
             host_linker_closure: vec![],
+            link_tools: vec![],
+            linker_input_dirs: vec![],
+            linker_input_closure: vec![],
         }
     }
 
@@ -3046,27 +3101,47 @@ mod tests {
     }
 
     /// A linker that Cargo's configuration sets for the host triple reaches
-    /// a linking unit together with the tools its driver may run, and a
-    /// unit that does not link gets neither.
+    /// a linking unit together with the tool its rustflags name and with
+    /// `linkerInputs`. The other tools of `nativeBuildInputs` reach no
+    /// linking unit, and a unit that does not link gets none of this.
     #[test]
-    fn configured_host_linker_reaches_linking_units_with_tools() {
+    fn linking_units_take_the_linker_and_the_tools_their_link_names() {
         let mut app = make_doc_unit("app", &[], &[], true);
         app.kind = UnitKind::Compile;
         app.crate_types = vec!["bin".into()];
         app.needs_linker = true;
         app.for_host = true;
+        app.profile.rustflags = vec!["-C".into(), "link-arg=-fuse-ld=mold".into()];
+        let mut plain = app.clone();
+        plain.key = "plain".into();
+        plain.profile.rustflags = vec![];
         let mut lib = make_doc_unit("lib", &[], &[], true);
         lib.kind = UnitKind::Compile;
         lib.for_host = true;
-        let units = vec![app, lib];
+        let units = vec![app, plain, lib];
         let key_to_idx: HashMap<String, usize> = units
             .iter()
             .enumerate()
             .map(|(i, u)| (u.key.clone(), i))
             .collect();
+        let tool = |value: &str| {
+            (
+                LinkTool {
+                    value: value.into(),
+                    bin_dir: Some(format!("/nix/store/{value}/bin")),
+                    path: format!("/nix/store/{value}/bin/ld.{value}"),
+                },
+                vec![format!("/nix/store/{value}")],
+            )
+        };
         let tools = CargoContext {
             host_linker: Some("/nix/store/clang/bin/clang".into()),
-            tool_dirs: vec!["/nix/store/mold/bin".into()],
+            host_linker_closure: vec!["/nix/store/clang".into()],
+            tool_dirs: vec!["/nix/store/protobuf/bin".into()],
+            tool_closure: vec!["/nix/store/protobuf".into()],
+            link_tools: vec![tool("lld"), tool("mold")],
+            linker_input_dirs: vec!["/nix/store/declared/bin".into()],
+            linker_input_closure: vec!["/nix/store/declared".into()],
             ..CargoContext::default()
         };
         let script = |idx: usize| {
@@ -3099,12 +3174,51 @@ mod tests {
             "{linking}"
         );
         assert!(
-            linking.contains("export PATH=/nix/store/cc/bin:/nix/store/mold/bin && "),
+            linking.contains(
+                "export PATH=/nix/store/cc/bin:/nix/store/mold/bin:/nix/store/declared/bin && "
+            ),
             "{linking}"
         );
-        let library = script(1);
+        assert_eq!(
+            tools.link_closure(&units[0], &TargetConfig::native()),
+            ["/nix/store/clang", "/nix/store/mold", "/nix/store/declared"]
+        );
+        let unnamed = script(1);
+        assert!(
+            unnamed.contains("export PATH=/nix/store/cc/bin:/nix/store/declared/bin && "),
+            "{unnamed}"
+        );
+        let library = script(2);
         assert!(!library.contains("linker="), "{library}");
-        assert!(!library.contains("/nix/store/mold/bin"), "{library}");
+        assert!(!library.contains("/nix/store/declared/bin"), "{library}");
+        for script in [&linking, &unnamed, &library] {
+            assert!(!script.contains("protobuf"), "{script}");
+        }
+    }
+
+    /// `ld.<name>` is the lookup for an ELF target, so a unit built for a
+    /// Windows target takes no tool from a `-fuse-ld=` flag.
+    #[test]
+    fn cross_target_unit_of_another_object_format_names_no_link_tool() {
+        let mut app = make_doc_unit("app", &[], &[], true);
+        app.needs_linker = true;
+        app.for_host = false;
+        app.profile.rustflags = vec!["-Clink-arg=-fuse-ld=lld".into()];
+        let tools = CargoContext {
+            link_tools: vec![(
+                LinkTool {
+                    value: "lld".into(),
+                    bin_dir: Some("/nix/store/lld/bin".into()),
+                    path: "/nix/store/lld/bin/ld.lld".into(),
+                },
+                vec!["/nix/store/lld".into()],
+            )],
+            ..CargoContext::default()
+        };
+        let msvc = TargetConfig::with_target("x86_64-pc-windows-msvc");
+        assert!(tools.link_closure(&app, &msvc).is_empty());
+        let elf = TargetConfig::with_target("aarch64-unknown-linux-gnu");
+        assert_eq!(tools.link_closure(&app, &elf), ["/nix/store/lld"]);
     }
 
     fn cross_link_script(units: &[NixUnit], dep_drv_map: &HashMap<String, String>) -> String {

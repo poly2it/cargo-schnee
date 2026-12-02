@@ -62,6 +62,12 @@
   rustToolchain ? null,
   nativeBuildInputs ? [],
   buildInputs ? [],
+  # Packages whose tools a link runs and that no flag names, such as one a
+  # linker wrapper script calls.  Every unit that links has their `bin`
+  # directories on `PATH`.  The linker of `.cargo/config.toml` and the tool
+  # a `-fuse-ld=` flag names are found among `nativeBuildInputs` without
+  # being listed here.
+  linkerInputs ? [],
   cargoExtraArgs ? [],
   # Args appended after `--` to the cargo-schnee subcommand.  Used by
   # clippyPackage to pass lint flags through to clippy-driver.
@@ -564,7 +570,7 @@ let
     pkgs.findutils
     pkgs.gnused
     pkgs.gnugrep
-  ] ++ nativeBuildInputs);
+  ] ++ nativeBuildInputs ++ linkerInputs);
 
   # Each input's `dev` output, or its main output when it has none, as
   # stdenv picks it. The planner follows what these propagate, as stdenv
@@ -573,6 +579,7 @@ let
   pickOutput = output: pkg: pkg.${output} or pkg;
   buildInputPaths = toString (map (pickOutput "dev") buildInputs);
   nativeBuildInputPaths = toString (map (pickOutput "dev") nativeBuildInputs);
+  linkerInputPaths = toString (map (pickOutput "dev") linkerInputs);
 
   plannerName = "${finalPname}-${finalVersion}-${intent}-planner";
 
@@ -596,6 +603,7 @@ let
       export PATH=${binPath}
       export CARGO_SCHNEE_BUILD_INPUTS=${lib.escapeShellArg buildInputPaths}
       export CARGO_SCHNEE_NATIVE_BUILD_INPUTS=${lib.escapeShellArg nativeBuildInputPaths}
+      export CARGO_SCHNEE_LINKER_INPUTS=${lib.escapeShellArg linkerInputPaths}
       ${envExportLines}
 
       mkdir -p workspace

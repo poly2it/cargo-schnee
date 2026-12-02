@@ -13,6 +13,7 @@ mod derivation;
 mod derivation_format;
 mod execve;
 pub(crate) mod graph_drv;
+mod link_tools;
 pub mod pipeline;
 mod profile;
 mod realise;
@@ -2556,6 +2557,35 @@ pub fn run_plan_nix(
     {
         closure_store_paths.push(store.clone());
     }
+    // A linking unit takes the tools its own link names, and not the rest
+    // of `nativeBuildInputs`.
+    let mut fuse_ld_values: Vec<String> = nix_units
+        .iter()
+        .filter(|u| u.needs_linker)
+        .flat_map(|u| link_tools::fuse_ld_values(&u.profile.rustflags))
+        .collect();
+    fuse_ld_values.sort();
+    fuse_ld_values.dedup();
+    let named_link_tools: Vec<link_tools::LinkTool> = fuse_ld_values
+        .iter()
+        .filter_map(|value| link_tools::resolve(value, |name| which_command_no_deref(name).ok()))
+        .collect();
+    let linker_inputs =
+        build_inputs::BuildInputs::gather(&[], &env_paths("CARGO_SCHNEE_LINKER_INPUTS"));
+    let linker_input_stores: Vec<String> = linker_inputs
+        .native
+        .iter()
+        .filter_map(|p| store_root(&p.to_string_lossy()))
+        .collect();
+    let link_stores = named_link_tools
+        .iter()
+        .filter_map(|tool| store_root(&tool.path))
+        .chain(linker_input_stores.iter().cloned());
+    for store in link_stores {
+        if !closure_store_paths.contains(&store) {
+            closure_store_paths.push(store);
+        }
+    }
     for store in &native_lib_stores {
         if !closure_store_paths.contains(store) {
             closure_store_paths.push(store.clone());
@@ -2810,6 +2840,23 @@ pub fn run_plan_nix(
         target_linker,
         host_linker_closure: closure_of(&host_linker_store),
         host_linker,
+        link_tools: named_link_tools
+            .into_iter()
+            .map(|tool| {
+                let closure = closure_of(&store_root(&tool.path));
+                (tool, closure)
+            })
+            .collect(),
+        linker_input_dirs: linker_inputs.bin_dirs(),
+        linker_input_closure: {
+            let mut closure: Vec<String> = linker_input_stores
+                .iter()
+                .flat_map(|s| closure_cache.get(s).cloned().unwrap_or_default())
+                .collect();
+            closure.sort();
+            closure.dedup();
+            closure
+        },
     };
     let mut native_lib_closure: Vec<String> = Vec::new();
     for store in &native_lib_stores {

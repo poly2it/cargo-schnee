@@ -233,6 +233,26 @@
                 touch $out
               '';
 
+            # A unit that links takes only the tools its link names, so a
+            # tool added to `nativeBuildInputs` leaves its derivation alone.
+            link-tool-inputs =
+              let
+                src = ./tests/fixtures/link-tool-inputs;
+                build = tools: self.lib.buildPackage {
+                  inherit pkgs src;
+                  cargoLock = src + "/Cargo.lock";
+                  nativeBuildInputs = [ pkgs.llvmPackages.clang pkgs.mold ] ++ tools;
+                };
+                plain = build [ ];
+                extended = build [ pkgs.hello ];
+              in
+              pkgs.runCommand "link-tool-inputs-check" { } ''
+                [ "$(${plain}/bin/link-tool-inputs)" = "link-tool-inputs ok" ]
+                cat ${plain.planner}/plan.txt ${extended.planner}/plan.txt
+                cmp ${plain.planner}/plan.txt ${extended.planner}/plan.txt
+                touch $out
+              '';
+
             # Test binaries that share a target name all run.
             test-package-same-name =
               let
