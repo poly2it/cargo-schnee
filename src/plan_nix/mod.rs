@@ -2092,6 +2092,40 @@ fn config_env(
     Ok(entries)
 }
 
+/// The linker that `[target.<triple>]` of the Cargo configuration in
+/// `project_dir`, or `CARGO_TARGET_<TRIPLE>_LINKER` in `env`, sets for
+/// `triple`, as Cargo resolves it: a bare name stays bare, and a path is
+/// relative to the directory that holds `.cargo`.
+fn config_linker(
+    project_dir: &Path,
+    env: HashMap<String, String>,
+    triple: &str,
+) -> Result<Option<PathBuf>> {
+    let home = tempfile::tempdir()?;
+    let gctx = planner_gctx(project_dir, home.path(), env);
+    Ok(gctx
+        .target_cfg_triple(triple)?
+        .linker
+        .map(|linker| linker.val.resolve_program(&gctx)))
+}
+
+/// `linker` as a path a unit's sandbox can run. Cargo leaves a bare name to
+/// the `PATH` rustc inherits, which here is the planner's.
+fn linker_on_path(linker: &Path) -> Result<String> {
+    let bare = linker.components().count() == 1;
+    let path = if bare {
+        which_command_no_deref(&linker.to_string_lossy()).with_context(|| {
+            format!(
+                "the linker `{}` that Cargo's configuration sets is not on PATH",
+                linker.display()
+            )
+        })?
+    } else {
+        linker.to_path_buf()
+    };
+    Ok(path.to_string_lossy().into_owned())
+}
+
 // Each parameter is one independent setting of the build pipeline, and
 // sibling branches add parameters here, so a parameter struct is left for
 // once those merge. `run_build_pipeline` carries the same allow.
@@ -2509,6 +2543,19 @@ pub fn run_plan_nix(
     if target.is_cross() && target_cc_store != host_cc_store {
         closure_store_paths.push(target_cc_store.clone());
     }
+    let host_linker = config_linker(
+        project_dir.unwrap_or(src),
+        std::env::vars().collect(),
+        &target.host_triple,
+    )?
+    .map(|linker| linker_on_path(&linker))
+    .transpose()?;
+    let host_linker_store = host_linker.as_deref().and_then(store_root);
+    if let Some(store) = &host_linker_store
+        && !closure_store_paths.contains(store)
+    {
+        closure_store_paths.push(store.clone());
+    }
     for store in &native_lib_stores {
         if !closure_store_paths.contains(store) {
             closure_store_paths.push(store.clone());
@@ -2761,6 +2808,8 @@ pub fn run_plan_nix(
             Vec::new()
         },
         target_linker,
+        host_linker_closure: closure_of(&host_linker_store),
+        host_linker,
     };
     let mut native_lib_closure: Vec<String> = Vec::new();
     for store in &native_lib_stores {
@@ -3359,6 +3408,38 @@ mod tests {
                 ("DATA".to_string(), ConfigEnvValue::Source("data".into())),
                 ("PLAIN".to_string(), ConfigEnvValue::Literal("x".into())),
             ]
+        );
+    }
+
+    /// A linker is read for its own triple, from the configuration file or
+    /// from `CARGO_TARGET_<TRIPLE>_LINKER`, and a bare name stays bare.
+    #[test]
+    fn config_linker_reads_the_triple_s_table_and_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".cargo")).unwrap();
+        std::fs::write(
+            dir.path().join(".cargo/config.toml"),
+            "[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n",
+        )
+        .unwrap();
+        let linker = |env: &[(&str, &str)], triple: &str| {
+            let env = env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            config_linker(dir.path(), env, triple).unwrap()
+        };
+        assert_eq!(
+            linker(&[], "x86_64-unknown-linux-gnu"),
+            Some(PathBuf::from("clang"))
+        );
+        assert_eq!(linker(&[], "aarch64-unknown-linux-gnu"), None);
+        assert_eq!(
+            linker(
+                &[("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "/x/gcc")],
+                "aarch64-unknown-linux-gnu"
+            ),
+            Some(PathBuf::from("/x/gcc"))
         );
     }
 

@@ -534,7 +534,7 @@ shared = { path = "../shared" }
                 &[],
                 "/src",
                 &[],
-                false,
+                &super::super::derivation::CargoContext::default(),
                 &[],
                 "",
             )

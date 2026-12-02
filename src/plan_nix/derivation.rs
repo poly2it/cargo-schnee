@@ -249,12 +249,42 @@ pub(super) struct CargoContext {
     pub(super) target_linker: Option<String>,
     /// The closure of `target_linker`.
     pub(super) target_linker_closure: Vec<String>,
+    /// The linker Cargo's configuration sets for the host triple, which
+    /// Cargo gives to every unit built for the host, and to every unit of a
+    /// build without a cross target.
+    pub(super) host_linker: Option<String>,
+    /// The closure of `host_linker`.
+    pub(super) host_linker_closure: Vec<String>,
 }
 
 impl CargoContext {
-    /// `target_linker` when `unit`'s build script runs for the cross target.
+    /// The configured linker Cargo names to `unit`'s build script as
+    /// `RUSTC_LINKER`.
     fn linker_for(&self, unit: &NixUnit) -> Option<&str> {
-        self.target_linker.as_deref().filter(|_| !unit.for_host)
+        if unit.for_host {
+            self.host_linker.as_deref()
+        } else {
+            self.target_linker.as_deref()
+        }
+    }
+
+    /// The closure of `linker_for`.
+    fn linker_closure_for(&self, unit: &NixUnit) -> &[String] {
+        if unit.for_host {
+            &self.host_linker_closure
+        } else {
+            &self.target_linker_closure
+        }
+    }
+
+    /// `PATH` of a unit that links: the C compiler's directory, then the
+    /// tools of `nativeBuildInputs`, among which a linker driver finds what
+    /// a flag such as `-fuse-ld=mold` names.
+    fn link_path(&self, cc_bin_dir: &str) -> String {
+        std::iter::once(cc_bin_dir)
+            .chain(self.tool_dirs.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(":")
     }
 }
 
@@ -493,7 +523,7 @@ pub(super) fn construct_derivation(
             path_prefix_remaps,
             src_store,
             &config_env_names,
-            cargo_context.link_build_id,
+            cargo_context,
             setup_scripts,
             &check,
         )?,
@@ -627,7 +657,12 @@ pub(super) fn construct_derivation(
         input_srcs.extend(cargo_context.rustdoc_closure.iter().cloned());
         input_srcs.extend(cargo_context.tool_closure.iter().cloned());
         if cargo_context.linker_for(unit).is_some() {
-            input_srcs.extend(cargo_context.target_linker_closure.iter().cloned());
+            input_srcs.extend(cargo_context.linker_closure_for(unit).iter().cloned());
+        }
+    } else if unit.needs_linker {
+        input_srcs.extend(cargo_context.tool_closure.iter().cloned());
+        if unit.for_host {
+            input_srcs.extend(cargo_context.host_linker_closure.iter().cloned());
         }
     }
     // clippy-driver's closure is added only to local units that actually run
@@ -923,8 +958,7 @@ pub(super) fn build_compile_script(
     src_store: &str,
     // Names of the `[env]` table, which a test binary sees when it runs.
     config_env_names: &[String],
-    // Whether the linker gives the output a GNU build ID.
-    link_build_id: bool,
+    tools: &CargoContext,
     // Matched setup script store paths.  See `construct_derivation` doc.
     setup_scripts: &[String],
     // Runs `schnee-refs` once rustc succeeds, empty for an unchecked unit.
@@ -961,8 +995,13 @@ pub(super) fn build_compile_script(
                 parts.push("target-feature=+crt-static".into());
             }
         }
+    } else if unit.needs_linker
+        && let Some(linker) = &tools.host_linker
+    {
+        parts.push("-C".into());
+        parts.push(format!("linker={}", shell_quote(linker)));
     }
-    if link_build_id && unit.needs_linker && !target.is_msvc() {
+    if tools.link_build_id && unit.needs_linker && !target.is_msvc() {
         parts.push("-C".into());
         parts.push("link-arg=-Wl,--build-id".into());
     }
@@ -1066,7 +1105,10 @@ pub(super) fn build_compile_script(
 
     // PATH for linker
     if unit.needs_linker {
-        script.push_str(&format!("export PATH={} && ", shell_quote(cc_bin_dir)));
+        script.push_str(&format!(
+            "export PATH={} && ",
+            shell_quote(&tools.link_path(cc_bin_dir))
+        ));
     }
 
     // Initialize EXTRA_ARGS for build script directives
@@ -2408,7 +2450,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
-            false,
+            &CargoContext::default(),
             setup_scripts,
             "",
         )
@@ -2731,6 +2773,8 @@ mod tests {
             link_build_id: false,
             target_linker: Some("/nix/store/cross-cc/bin/aarch64-unknown-linux-gnu-gcc".into()),
             target_linker_closure: vec![],
+            host_linker: None,
+            host_linker_closure: vec![],
         }
     }
 
@@ -2753,12 +2797,21 @@ mod tests {
         assert!(!script.contains("RUSTC_WORKSPACE_WRAPPER"));
     }
 
-    /// cargo-schnee gives host units no linker, so their build scripts see
-    /// none either.
+    /// A host unit's build script sees no linker unless Cargo's
+    /// configuration sets one for the host triple.
     #[test]
-    fn host_run_script_has_no_rustc_linker() {
+    fn host_run_script_names_only_a_configured_host_linker() {
         let script = run_script_with_tools(true, &test_tools());
         assert!(!script.contains("RUSTC_LINKER"), "{script}");
+        let tools = CargoContext {
+            host_linker: Some("/nix/store/clang/bin/clang".into()),
+            ..test_tools()
+        };
+        let script = run_script_with_tools(true, &tools);
+        assert!(
+            script.contains("export RUSTC_LINKER=/nix/store/clang/bin/clang && "),
+            "{script}"
+        );
     }
 
     /// Without `cargo` on the planner's `PATH`, `CARGO` stays unset rather
@@ -2860,7 +2913,7 @@ mod tests {
             &[],
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-my-lib",
             &[],
-            false,
+            &CargoContext::default(),
             &[],
             "",
         )
@@ -2979,7 +3032,10 @@ mod tests {
                 &[],
                 SRC_STORE,
                 &[],
-                build_id,
+                &CargoContext {
+                    link_build_id: build_id,
+                    ..CargoContext::default()
+                },
                 &[],
                 "",
             )
@@ -2987,6 +3043,68 @@ mod tests {
         };
         assert!(script(true).contains("-C link-arg=-Wl,--build-id"));
         assert!(!script(false).contains("--build-id"));
+    }
+
+    /// A linker that Cargo's configuration sets for the host triple reaches
+    /// a linking unit together with the tools its driver may run, and a
+    /// unit that does not link gets neither.
+    #[test]
+    fn configured_host_linker_reaches_linking_units_with_tools() {
+        let mut app = make_doc_unit("app", &[], &[], true);
+        app.kind = UnitKind::Compile;
+        app.crate_types = vec!["bin".into()];
+        app.needs_linker = true;
+        app.for_host = true;
+        let mut lib = make_doc_unit("lib", &[], &[], true);
+        lib.kind = UnitKind::Compile;
+        lib.for_host = true;
+        let units = vec![app, lib];
+        let key_to_idx: HashMap<String, usize> = units
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (u.key.clone(), i))
+            .collect();
+        let tools = CargoContext {
+            host_linker: Some("/nix/store/clang/bin/clang".into()),
+            tool_dirs: vec!["/nix/store/mold/bin".into()],
+            ..CargoContext::default()
+        };
+        let script = |idx: usize| {
+            build_compile_script(
+                &units[idx],
+                &units,
+                &key_to_idx,
+                &HashMap::new(),
+                "/nix/store/rustc-bin/bin/rustc",
+                "",
+                "/nix/store/rust-sysroot",
+                "/nix/store/coreutils/bin",
+                "/nix/store/cc/bin",
+                &TargetConfig::native(),
+                &[],
+                &[],
+                &[],
+                &[],
+                SRC_STORE,
+                &[],
+                &tools,
+                &[],
+                "",
+            )
+            .unwrap()
+        };
+        let linking = script(0);
+        assert!(
+            linking.contains("-C linker=/nix/store/clang/bin/clang"),
+            "{linking}"
+        );
+        assert!(
+            linking.contains("export PATH=/nix/store/cc/bin:/nix/store/mold/bin && "),
+            "{linking}"
+        );
+        let library = script(1);
+        assert!(!library.contains("linker="), "{library}");
+        assert!(!library.contains("/nix/store/mold/bin"), "{library}");
     }
 
     fn cross_link_script(units: &[NixUnit], dep_drv_map: &HashMap<String, String>) -> String {
@@ -3012,7 +3130,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
-            false,
+            &CargoContext::default(),
             &[],
             "",
         )
@@ -3611,7 +3729,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
-            false,
+            &CargoContext::default(),
             &[],
             "",
         )
@@ -3689,7 +3807,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
-            false,
+            &CargoContext::default(),
             &[],
             "",
         )
@@ -3777,7 +3895,7 @@ mod tests {
             &[],
             SRC_STORE,
             &[],
-            false,
+            &CargoContext::default(),
             &[],
             "",
         )

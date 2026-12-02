@@ -1011,6 +1011,16 @@ links. In a devshell, set `LIBRARY_PATH` to the same directories.
 `nativeBuildInputs` reaches every build-script run, together with what it
 propagates. The `bin` directory of each package is on the script's `PATH`,
 so a build script that runs `protoc` or `cmake` finds it as under Cargo.
+Every unit that links has the same directories on its `PATH`, after the C
+compiler, so a linker driver finds a tool that a flag such as
+`-fuse-ld=mold` names.
+
+A linker that `[target.<triple>]` of `.cargo/config.toml` or
+`CARGO_TARGET_<TRIPLE>_LINKER` sets for the build machine's triple links
+every unit built for that triple, as under Cargo. The planner resolves a
+bare name such as `clang` on its own `PATH`, so the package that holds the
+linker belongs in `nativeBuildInputs`. A `target.'cfg(…)'.linker` entry is
+not read.
 
 #### `env`
 

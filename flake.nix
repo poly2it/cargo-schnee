@@ -214,6 +214,25 @@
                 nativeBuildInputs = [ pkgs.hello ];
               };
 
+            # A linker and the rustflags that `.cargo/config.toml` sets for
+            # the target reach every linking unit together, with the tools
+            # of `nativeBuildInputs` that the linker driver runs.
+            config-linker =
+              let
+                src = ./tests/fixtures/config-linker;
+                built = self.lib.buildPackage {
+                  inherit pkgs src;
+                  cargoLock = src + "/Cargo.lock";
+                  nativeBuildInputs = [ pkgs.llvmPackages.clang pkgs.mold ];
+                };
+              in
+              pkgs.runCommand "config-linker-check" { nativeBuildInputs = [ pkgs.binutils ]; } ''
+                [ "$(${built}/bin/config-linker)" = "config-linker ok" ]
+                readelf -p .comment ${built}/bin/config-linker | tee comment
+                grep -q mold comment
+                touch $out
+              '';
+
             # Test binaries that share a target name all run.
             test-package-same-name =
               let
